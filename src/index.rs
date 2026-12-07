@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: MIT
+
+//! The index of a project for one question: what ranking needs of each file, never its text.
+
+use std::{collections::HashSet, path::Path, sync::Arc};
+
+use crate::{
+    Error, Files,
+    definitions::each_definition_bytes,
+    files::{MAX_LISTED, project_files},
+    git::{self, Listing},
+    rank,
+    read::{Folders, MAX_FILE_BYTES, folder_of, parallel, read_into, regular_file},
+};
+
+/// What every file gets of the total, at least, so a large project is indexed across all of its
+/// files and not only the first ones in alphabetical order.
+const MIN_READ_BYTES: usize = 2 * 1024;
+/// What is read of the whole project, at most. The index keeps no text, so this bounds the time
+/// it takes, not the memory.
+const MAX_TOTAL_READ: usize = 128 * 1024 * 1024;
+
+/// What the index keeps of a file. Not its text: ranking needs only counts and names, and the few
+/// files that are shown are read again.
+pub(crate) struct Source {
+    pub path: String,
+    /// The file's size on disk.
+    pub size: u64,
+    /// Fingerprints of the names it defines. The definitions themselves are found again for the
+    /// few files whose outline is shown.
+    pub defines: Arc<[u64]>,
+    /// What its text says about the question; none when the file was too large to read.
+    pub scan: Option<rank::Scan>,
+    pub hits: rank::Hits,
+}
+
+/// Reads and indexes the `files` of the project at `root` against `question`, on several threads.
+/// `root` is canonical. A file that is not a regular file inside the project, or holds a NUL
+/// byte, is left out.
+pub(crate) fn load(
+    root: &Path,
+    files: Files,
+    question: &str,
+) -> Result<(rank::Query, Vec<Source>), Error> {
+    let mut listing = match files {
+        Files::Listed(paths) => return Ok(load_listed(root, &project_files(paths), question)),
+        Files::Git => match Listing::start_canonical(root)? {
+            Some(listing) => listing,
+            None => {
+                return Ok(load_listed(
+                    root,
+                    &project_files(git::every_file(root)?),
+                    question,
+                ));
+            }
+        },
+    };
+    let tracked = project_files(std::mem::take(&mut listing.tracked));
+    // With nothing tracked, every file is untracked: wait for Git, so the question's file types
+    // are known.
+    if tracked.is_empty() {
+        let untracked = project_files(listing.untracked()?);
+        return Ok(load_listed(root, &untracked, question));
+    }
+    let query = rank::Query::new(question, &extensions(&tracked));
+    let share = share(tracked.len());
+    let mut sources = index(root, &tracked, &query, share);
+    let untracked = project_files(listing.untracked()?);
+    if untracked.is_empty() {
+        return Ok((query, sources));
+    }
+    // The files of both lists, sorted and at most as many as one list may hold.
+    let mut every: Vec<&String> = tracked.iter().chain(&untracked).collect();
+    every.sort_unstable();
+    every.truncate(MAX_LISTED);
+    let last = every.last().map(|path| (*path).clone());
+    let kept = |path: &str| last.as_deref().is_some_and(|last| path <= last);
+    let untracked: Vec<String> = untracked.into_iter().filter(|path| kept(path)).collect();
+    sources.retain(|source| kept(&source.path));
+    sources.extend(index(root, &untracked, &query, share));
+    sources.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    Ok((query, sources))
+}
+
+fn load_listed(root: &Path, paths: &[String], question: &str) -> (rank::Query, Vec<Source>) {
+    let query = rank::Query::new(question, &extensions(paths));
+    let sources = index(root, paths, &query, share(paths.len()));
+    (query, sources)
+}
+
+/// The file types of a project, so that naming one in a question, as in "configuration.nix", is
+/// not taken as a word to look for.
+pub(crate) fn extensions(paths: &[String]) -> HashSet<String> {
+    paths
+        .iter()
+        .filter_map(|path| path.rsplit_once('.'))
+        .map(|(_, extension)| extension.to_lowercase())
+        .collect()
+}
+
+/// What may be read of each of `files` files.
+pub(crate) fn share(files: usize) -> usize {
+    (MAX_TOTAL_READ / files.max(1)).clamp(MIN_READ_BYTES, MAX_FILE_BYTES as usize)
+}
+
+fn index(root: &Path, paths: &[String], query: &rank::Query, share: usize) -> Vec<Source> {
+    let indexed = parallel(
+        paths,
+        || (Vec::new(), rank::Scratch::default(), Folders::default()),
+        |(bytes, scratch, folders), path| {
+            // Each thread takes neighbouring files, so it checks each folder about once.
+            if !folders.inside(root, folder_of(path)) {
+                return None;
+            }
+            let (full, size) = regular_file(root, path)?;
+            let read_ok = if size <= MAX_FILE_BYTES {
+                read_into(&full, size, share, bytes)?;
+                true
+            } else {
+                false
+            };
+            let mut names: Vec<&[u8]> = Vec::new();
+            if read_ok {
+                each_definition_bytes(path, bytes, |_, name| names.push(name));
+            }
+            Some(Source {
+                path: path.clone(),
+                size,
+                defines: rank::defines(&names, scratch),
+                hits: rank::hits(path, &names, query, scratch),
+                scan: read_ok.then(|| rank::scan(bytes, query, scratch)),
+            })
+        },
+    );
+    indexed.into_iter().flatten().collect()
+}

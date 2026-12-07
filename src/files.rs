@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: MIT
+
+//! Which files of a project there are to look at, and which of them are never read.
+
+use std::borrow::Cow;
+
+/// The most files a project's map knows of.
+pub(crate) const MAX_LISTED: usize = 5_000;
+
+#[inline]
+fn ascii_lower(path: &str) -> Cow<'_, str> {
+    if path.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        Cow::Owned(path.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(path)
+    }
+}
+
+/// Whether a file is likely to hold a credential or is only a generated lock or store. Such a
+/// file is neither read nor listed.
+pub(crate) fn private(path: &str) -> bool {
+    let lower = ascii_lower(path);
+    credential_like_lower(&lower) || generated_lower(&lower)
+}
+
+/// Whether a path is likely to hold a credential: key and secret folders, files and extensions.
+pub fn credential_like(path: &str) -> bool {
+    let lower = ascii_lower(path);
+    credential_like_lower(&lower)
+}
+
+fn credential_like_lower(lower: &str) -> bool {
+    let name = lower.rsplit('/').next().unwrap_or_default();
+    lower.split('/').any(|part| {
+        matches!(
+            part,
+            ".ssh"
+                | ".aws"
+                | ".gnupg"
+                | ".kube"
+                | ".docker"
+                | ".terraform"
+                | ".azure"
+                | ".oci"
+                | "gcloud"
+                | ".password-store"
+        )
+    }) || ["id_rsa", "id_dsa", "id_ed25519", "id_ecdsa", ".env"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+        || matches!(
+            name,
+            ".netrc"
+                | ".npmrc"
+                | ".pypirc"
+                | ".git-credentials"
+                | "credentials.json"
+                | ".pgpass"
+                | ".my.cnf"
+                | ".s3cfg"
+                | ".boto"
+                | ".vault-token"
+                | ".dockercfg"
+                | ".yarnrc.yml"
+                | "auth.json"
+                | "kubeconfig"
+        )
+        || ["secret", "credential", "password", "passwd"]
+            .iter()
+            .any(|word| name.contains(word))
+        || [
+            ".pem",
+            ".key",
+            ".p12",
+            ".pfx",
+            ".age",
+            ".gpg",
+            ".asc",
+            ".kdbx",
+            ".keystore",
+            ".jks",
+            ".tfstate",
+            ".tfvars",
+            ".ppk",
+            ".p8",
+            ".keychain",
+            ".keychain-db",
+            ".ovpn",
+        ]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
+}
+
+/// Dependencies, stores and lock files: not worth a model's attention.
+fn generated_lower(lower: &str) -> bool {
+    let name = lower.rsplit('/').next().unwrap_or_default();
+    lower.split('/').any(|part| part == "node_modules")
+        || [".sqlite", ".db", ".lock", "-lock.json", "-lock.yaml"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+}
+
+/// Whether a path is a plain path inside the project: relative, with no `..`, `.` or empty part
+/// and nothing inside a `.git` folder.
+fn plain(path: &str) -> bool {
+    !path.starts_with('/')
+        && (!cfg!(windows) || !path.contains(['\\', ':']))
+        && path
+            .split('/')
+            .all(|part| !matches!(part, "" | "." | "..") && !part.eq_ignore_ascii_case(".git"))
+}
+
+/// The files of a project that may be looked at, out of `paths`: plain relative paths that are
+/// not [`credential_like`], lock files or dependency folders, sorted, once each, and at most
+/// 5,000 of them.
+pub fn project_files(paths: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut files: Vec<String> = paths
+        .into_iter()
+        .filter(|path| plain(path) && !private(path))
+        .collect();
+    if !files.is_sorted() {
+        files.sort_unstable();
+    }
+    files.dedup();
+    files.truncate(MAX_LISTED);
+    files
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_kind_of_credential_file_is_recognised() {
+        for secret in [
+            ".env",
+            ".env.production",
+            "deploy/id_rsa",
+            "certs/server.pem",
+            ".pgpass",
+            "home/.my.cnf",
+            ".s3cfg",
+            "x/.boto",
+            ".vault-token",
+            ".dockercfg",
+            ".yarnrc.yml",
+            "php/auth.json",
+            "kubeconfig",
+            ".azure/accessTokens.json",
+            ".oci/config",
+            "a/gcloud/credentials.db",
+            ".password-store/mail.gpg",
+            "id_dsa",
+            "infra/prod.tfvars",
+            "keys/deploy.ppk",
+            "AuthKey_ABC.p8",
+            "Library/login.keychain-db",
+            "vpn/work.ovpn",
+            "Keys/ID_DSA",
+        ] {
+            assert!(credential_like(secret), "{secret}");
+        }
+        for ordinary in [
+            "src/main.rs",
+            "docs/auth.md",
+            "gcloud.md",
+            "my.cnf.example",
+            "p8.txt",
+        ] {
+            assert!(!credential_like(ordinary), "{ordinary}");
+        }
+    }
+
+    #[test]
+    fn only_plain_paths_of_files_worth_reading_are_kept_sorted_and_once() {
+        let given = [
+            "src/b.rs",
+            "src/a.rs",
+            "src/a.rs",
+            "/etc/passwd",
+            "../outside.rs",
+            "src/./a.rs",
+            ".git/config",
+            "sub/.GIT/HEAD",
+            "a//b.rs",
+            ".env",
+            "Cargo.lock",
+            "web/node_modules/x/index.js",
+        ];
+        assert_eq!(
+            project_files(given.map(str::to_owned)),
+            ["src/a.rs", "src/b.rs"]
+        );
+    }
+}
