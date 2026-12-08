@@ -106,10 +106,47 @@ fn is_credential_name(name: &str) -> bool {
 }
 
 #[inline]
+fn is_generated_dir(part: &str) -> bool {
+    matches!(
+        part,
+        "node_modules"
+            | "bower_components"
+            | ".pnpm-store"
+            | "target"
+            | "dist"
+            | ".venv"
+            | "venv"
+            | "__pycache__"
+            | ".tox"
+            | ".pytest_cache"
+            | ".mypy_cache"
+            | ".ruff_cache"
+            | ".eggs"
+            | ".next"
+            | ".nuxt"
+            | ".svelte-kit"
+            | ".turbo"
+            | ".parcel-cache"
+            | ".angular"
+            | ".cache"
+            | ".gradle"
+            | ".dart_tool"
+            | "deriveddata"
+            | "coverage"
+            | ".nyc_output"
+    )
+}
+
+#[inline]
 fn is_generated_name(name: &str) -> bool {
     if let Some((_, ext)) = name.rsplit_once('.') {
         match ext {
-            "sqlite" | "db" | "lock" => return true,
+            "sqlite" | "sqlite3" | "db" | "lock" | "pyc" | "pyo" | "class" | "wasm" => {
+                return true;
+            }
+            "js" => return name.ends_with(".min.js"),
+            "css" => return name.ends_with(".min.css"),
+            "map" => return name.ends_with(".js.map") || name.ends_with(".css.map"),
             "json" => return name.ends_with("-lock.json"),
             "yaml" => return name.ends_with("-lock.yaml"),
             _ => {}
@@ -127,13 +164,17 @@ fn credential_like_lower(lower: &str) -> bool {
 }
 
 fn private_lower(lower: &str) -> bool {
-    let name = lower.rsplit_once('/').map_or(lower, |(_, file)| file);
+    let (dir, name) = lower.rsplit_once('/').unwrap_or(("", lower));
     if is_generated_name(name) || is_credential_name(name) {
         return true;
     }
-    lower
-        .split('/')
-        .any(|part| part == "node_modules" || is_credential_dir(part))
+    if is_credential_dir(name) {
+        return true;
+    }
+    !dir.is_empty()
+        && dir
+            .split('/')
+            .any(|part| is_generated_dir(part) || is_credential_dir(part))
 }
 
 /// Whether a path is a plain path inside the project: relative, with no `..`, `.` or empty part
@@ -222,10 +263,34 @@ mod tests {
             ".env",
             "Cargo.lock",
             "web/node_modules/x/index.js",
+            "target/debug/build/out.rs",
+            "crates/sub/target/release/app.d",
+            "web/dist/app.js",
+            ".venv/lib/python3.12/site.py",
+            "api/__pycache__/main.cpython-312.pyc",
+            "web/.next/static/chunks/main.js",
+            "app/.gradle/caches/foo.txt",
+            "coverage/lcov.info",
+            "web/bundle.min.js",
+            "web/bundle.js.map",
+            "web/style.min.css",
+            "pkg/module.wasm",
+            // Real source files whose names resemble ignored directory names must stay.
+            "src/target.rs",
+            "src/dist.ts",
+            "src/coverage.go",
+            "target",
         ];
         assert_eq!(
             project_files(given.map(str::to_owned)),
-            ["src/a.rs", "src/b.rs"]
+            [
+                "src/a.rs",
+                "src/b.rs",
+                "src/coverage.go",
+                "src/dist.ts",
+                "src/target.rs",
+                "target",
+            ]
         );
     }
 }

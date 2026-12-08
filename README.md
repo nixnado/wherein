@@ -20,8 +20,10 @@ on macOS; it builds for Linux and Windows, but has not been tested there yet.
 ## Safety and honesty first
 
 - **Credential and noise filtering**: Files that commonly hold secrets (`.env`, private keys,
-  `.npmrc`, cloud configs, keychains, `.tfvars`, and more), lock files, and dependency folders are
-  never read or listed.
+  `.npmrc`, cloud configs, keychains, `.tfvars`, and more), lock files, minified/compiled
+  artifacts, and common build/dependency folders (`node_modules`, `target`, `.venv`, `dist`,
+  `__pycache__`, `.next`, `.gradle`, etc.) are never read or listed, even if `.gitignore` misses
+  them.
 - **Confined file reading**: Only regular files inside the project root are opened: never symlinks
   or junctions, never devices or pipes, and never through a directory swapped for a link leading
   outside the project.
@@ -61,6 +63,25 @@ Options:
 - `--list [<n>]`: Print the top `n` files (default 10) with their scores and reasons.
 - `--json`: Emit structured JSON instead of text.
 - `-h, --help`, `-V, --version`: Print usage or version.
+
+For an external agent harness (Python, TypeScript, Go, or shell) that wants structured starting
+points without reading full file bodies:
+
+```bash
+wherein --agent --json "where are refunds rounded"
+```
+
+```json
+{
+  "text": "This was attached from the project folder...",
+  "map_bytes": 2410,
+  "attached": [],
+  "files": ["src/money.rs", "src/refund.rs"],
+  "seeds": [
+    { "path": "src/refund.rs", "reason": "defines round_refund_cents" }
+  ]
+}
+```
 
 ## Library usage
 
@@ -151,6 +172,14 @@ For repeated queries in a single process using `wherein::Workspace`, unchanged f
 with `stat` instead of re-opened: on the synthetic 5,000-file repository, a follow-up query drops
 from ~53 ms cold to ~15 ms with `Files::Git` and ~8.6 ms with `Files::Listed`, while producing the
 same output as a cold run.
+
+## How it compares
+
+| Approach | Examples | Strength | Where `wherein` differs |
+|---|---|---|---|
+| Repo packers | `repomix`, `gitingest` | Pack whole repos into one prompt | Ranks and budgets per question, never dumps unrelated code, redacts secrets, marks omitted line spans |
+| Tree-sitter repo maps | `probe`, Aider ports | AST-accurate symbol graphs | Pure safe Rust (`#![forbid(unsafe_code)]`), zero C grammars or persistent index, ~10 MB RSS, built-in symlink/credential/redaction boundary |
+| Raw text search | `ripgrep` | Fastest exact regex search | Combines path, definition, BM25, and symbol-link ranking into prompt-ready budgeted context with stated reasons |
 
 ## Limits
 

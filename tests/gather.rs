@@ -11,11 +11,13 @@ fn gather(root: &Path, question: &str, budget: Budget) -> Result<Selection, wher
 }
 
 fn git(root: &Path, arguments: &[&str]) {
+    let null_config = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let status = std::process::Command::new("git")
         .args(["-c", "user.name=t", "-c", "user.email=t@t"])
         .args(arguments)
         .current_dir(root)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_GLOBAL", null_config)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .status()
         .unwrap();
     assert!(status.success(), "git {arguments:?}");
@@ -537,4 +539,144 @@ fn additional_languages_produce_definition_reasons_outlines_and_links() {
         "{}",
         proto_ctx.text()
     );
+}
+
+#[test]
+fn unignored_build_dependency_and_artifact_directories_are_excluded() {
+    // No `.gitignore`: verify wherein still skips build/dependency trees and minified artifacts
+    // while keeping real source files whose own names resemble ignored directory names.
+    let directory = project(&[
+        (
+            "src/billing.rs",
+            "pub fn round_refund_cents() -> u64 { 1 }\n",
+        ),
+        (
+            "src/target.rs",
+            "pub fn target_currency() -> &'static str { \"USD\" }\n",
+        ),
+        (
+            "target/debug/deps/round_refund_cents.rs",
+            "pub fn round_refund_cents() {}\n",
+        ),
+        (
+            "crates/app/target/release/out.rs",
+            "pub fn round_refund_cents() {}\n",
+        ),
+        (
+            "node_modules/pkg/round_refund_cents.js",
+            "export function round_refund_cents() {}\n",
+        ),
+        (
+            ".venv/lib/round_refund_cents.py",
+            "def round_refund_cents(): pass\n",
+        ),
+        (
+            "dist/round_refund_cents.js",
+            "function round_refund_cents() {}\n",
+        ),
+        (
+            "web/.next/chunks/round_refund_cents.js",
+            "function round_refund_cents() {}\n",
+        ),
+        ("web/app.min.js", "function round_refund_cents(){}\n"),
+        ("web/app.js.map", "{\"sources\":[\"round_refund_cents\"]}\n"),
+    ]);
+    let root = directory.path();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "no gitignore"]);
+
+    let cold = wherein::gather(root, Files::Git, "round_refund_cents", Budget::ASK).unwrap();
+    assert_eq!(cold.files(), ["src/billing.rs", "src/target.rs"]);
+    assert_eq!(cold.attached().len(), 1);
+    assert_eq!(cold.attached()[0].path, "src/billing.rs");
+
+    let mut ws = wherein::Workspace::open(root).unwrap();
+    assert_eq!(
+        ws.gather(Files::Git, "round_refund_cents", Budget::ASK)
+            .unwrap(),
+        cold
+    );
+    assert_eq!(
+        ws.gather(Files::Git, "target_currency", Budget::ASK)
+            .unwrap()
+            .attached()[0]
+            .path,
+        "src/target.rs"
+    );
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn cli_agent_json_and_list_json_contract() {
+    let directory = project(&[
+        (".env", "API_KEY=ghp_0123456789abcdefghijABCDEFGHIJ012345\n"),
+        (
+            "src/refund.rs",
+            "pub fn round_refund_cents(x: u64) -> u64 { x }\n",
+        ),
+        (
+            "src/config.rs",
+            "pub const TOKEN: &str = \"ghp_0123456789abcdefghijABCDEFGHIJ012345\";\n",
+        ),
+    ]);
+    let root = directory.path();
+    let bin = env!("CARGO_BIN_EXE_wherein");
+
+    // `--agent --json`: structured output for external coding-agent harnesses.
+    let agent_out = std::process::Command::new(bin)
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--agent",
+            "--json",
+            "round_refund_cents",
+        ])
+        .output()
+        .unwrap();
+    assert!(agent_out.status.success(), "{:?}", agent_out);
+    let agent: serde_json::Value = serde_json::from_slice(&agent_out.stdout).unwrap();
+    assert_eq!(
+        agent["files"],
+        serde_json::json!(["src/config.rs", "src/refund.rs"])
+    );
+    assert_eq!(agent["attached"], serde_json::json!([]));
+    assert_eq!(agent["seeds"][0]["path"], "src/refund.rs");
+    assert_eq!(agent["seeds"][0]["reason"], "defines round_refund_cents");
+    assert!(!agent["text"].as_str().unwrap().contains(".env"));
+
+    // `--list 2 --json`: ranked list with score and reason.
+    let list_out = std::process::Command::new(bin)
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--list",
+            "2",
+            "--json",
+            "round_refund_cents",
+        ])
+        .output()
+        .unwrap();
+    assert!(list_out.status.success());
+    let list: serde_json::Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    assert_eq!(list[0]["path"], "src/refund.rs");
+    assert!(list[0]["score"].as_f64().unwrap() > 0.0);
+
+    // Default `--json` redacts secrets in attached files.
+    let ask_out = std::process::Command::new(bin)
+        .args(["-C", root.to_str().unwrap(), "--json", "config.rs TOKEN"])
+        .output()
+        .unwrap();
+    assert!(ask_out.status.success());
+    let ask: serde_json::Value = serde_json::from_slice(&ask_out.stdout).unwrap();
+    let text = ask["text"].as_str().unwrap();
+    assert!(text.contains("[redacted]"), "{text}");
+    assert!(!text.contains("ghp_0123456789"), "{text}");
+
+    // Bad CLI usage exits with status 2.
+    let bad = std::process::Command::new(bin)
+        .args(["--unknown-flag", "hi"])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
 }

@@ -131,6 +131,9 @@ pub fn open_read(path: &Path) -> io::Result<fs::File> {
     {
         use std::os::windows::fs::MetadataExt;
         for ancestor in path.ancestors() {
+            if ancestor.as_os_str().is_empty() {
+                continue;
+            }
             if fs::symlink_metadata(ancestor)?.file_attributes() & 0x400 != 0 {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
