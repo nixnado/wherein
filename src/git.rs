@@ -233,7 +233,7 @@ fn tracked_inner(root: &Path, is_canonical: bool) -> Option<Vec<String>> {
     if bytes.len() as u64 > MAX_INDEX_BYTES {
         return None;
     }
-    let mut files = Vec::new();
+    let mut files = Vec::with_capacity(usize::try_from(count_hint(&bytes)).unwrap_or(0));
     each_entry(&bytes, |path| {
         if let Some(path) = path.strip_prefix(under.as_bytes())
             && let Ok(path) = std::str::from_utf8(path)
@@ -275,6 +275,13 @@ fn read_small(path: &Path) -> Option<String> {
         .read_to_string(&mut text)
         .ok()?;
     Some(text)
+}
+
+fn count_hint(index: &[u8]) -> u32 {
+    index
+        .get(8..12)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map_or(0, u32::from_be_bytes)
 }
 
 /// Calls `each` with the path of every entry of a Git index, in its order, which is sorted. An
@@ -323,10 +330,14 @@ fn each_entry(index: &[u8], mut each: impl FnMut(&[u8])) -> Option<()> {
             at += length + 1;
         } else {
             let length = memchr::memchr(0, index.get(at..end)?)?;
-            path.clear();
-            path.extend_from_slice(&index[at..at + length]);
+            let slice = &index[at..at + length];
             // The entry is padded with one to eight NUL bytes to a multiple of eight.
             at = start + ((at - start + length + 8) & !7);
+            if at > end {
+                return None;
+            }
+            each(slice);
+            continue;
         }
         if at > end {
             return None;

@@ -10,7 +10,7 @@ use crate::{
     files::{MAX_LISTED, project_files},
     git::{self, Listing},
     rank,
-    read::{Folders, MAX_FILE_BYTES, folder_of, parallel, read_into, regular_file},
+    read::{MAX_FILE_BYTES, ReadOutcome, RootDir, folder_of, parallel_indexed},
 };
 
 /// What every file gets of the total, at least, so a large project is indexed across all of its
@@ -91,11 +91,30 @@ fn load_listed(root: &Path, paths: &[String], question: &str) -> (rank::Query, V
 /// The file types of a project, so that naming one in a question, as in "configuration.nix", is
 /// not taken as a word to look for.
 pub(crate) fn extensions(paths: &[String]) -> HashSet<String> {
-    paths
-        .iter()
-        .filter_map(|path| path.rsplit_once('.'))
-        .map(|(_, extension)| extension.to_lowercase())
-        .collect()
+    let mut found: HashSet<String> = HashSet::new();
+    let mut stack = [0u8; 32];
+    for path in paths {
+        let Some((_, extension)) = path.rsplit_once('.') else {
+            continue;
+        };
+        let bytes = extension.as_bytes();
+        if bytes.len() <= stack.len() && bytes.is_ascii() {
+            for (dst, &src) in stack.iter_mut().zip(bytes) {
+                *dst = src.to_ascii_lowercase();
+            }
+            if let Ok(lower) = std::str::from_utf8(&stack[..bytes.len()])
+                && !found.contains(lower)
+            {
+                found.insert(lower.to_owned());
+            }
+        } else {
+            let lower = extension.to_lowercase();
+            if !found.contains(&lower) {
+                found.insert(lower);
+            }
+        }
+    }
+    found
 }
 
 /// What may be read of each of `files` files.
@@ -104,21 +123,22 @@ pub(crate) fn share(files: usize) -> usize {
 }
 
 fn index(root: &Path, paths: &[String], query: &rank::Query, share: usize) -> Vec<Source> {
-    let indexed = parallel(
+    let Some(root_dir) = RootDir::open(root) else {
+        return Vec::new();
+    };
+    let indexed = parallel_indexed(
         paths,
-        || (Vec::new(), rank::Scratch::default(), Folders::default()),
-        |(bytes, scratch, folders), path| {
-            // Each thread takes neighbouring files, so it checks each folder about once.
-            if !folders.inside(root, folder_of(path)) {
+        || (Vec::new(), rank::Scratch::default(), root_dir.cursor()),
+        |(bytes, scratch, cursor), pos, path| {
+            let folder = folder_of(path);
+            let reuse_leaf = paths
+                .get(pos + 1)
+                .is_some_and(|next| folder_of(next) == folder);
+            let (size, outcome) = cursor.read_regular(path, reuse_leaf, share, bytes)?;
+            if outcome == ReadOutcome::Binary {
                 return None;
             }
-            let (full, size) = regular_file(root, path)?;
-            let read_ok = if size <= MAX_FILE_BYTES {
-                read_into(&full, size, share, bytes)?;
-                true
-            } else {
-                false
-            };
+            let read_ok = outcome == ReadOutcome::Text;
             let mut names: Vec<&[u8]> = Vec::new();
             if read_ok {
                 each_definition_bytes(path, bytes, |_, name| names.push(name));

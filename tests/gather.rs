@@ -517,7 +517,10 @@ fn additional_languages_produce_definition_reasons_outlines_and_links() {
     let root = directory.path();
     let ranked = wherein::rank(root, Files::Git, "fix roundRefundCents").unwrap();
     assert_eq!(ranked[0].path, "src/OrderService.java");
-    assert_eq!(ranked[0].reason.as_deref(), Some("defines roundRefundCents"));
+    assert_eq!(
+        ranked[0].reason.as_deref(),
+        Some("defines roundRefundCents")
+    );
     // `OrderService.java` references `RetryPolicy`, linking `RetryPolicy.kt` above unrelated files.
     assert_eq!(ranked[1].path, "src/RetryPolicy.kt");
 

@@ -199,11 +199,26 @@ fn map_text(
     text
 }
 
-fn clean(text: &str) -> String {
-    redact::secrets(text)
+fn clean(text: &str) -> std::borrow::Cow<'_, str> {
+    let redacted = redact::secrets(text);
+    let has_control = redacted.bytes().any(|byte| {
+        (byte < 0x20 && !matches!(byte, b'\n' | b'\t')) || byte == 0x7f || byte >= 0x80
+    });
+    if !has_control {
+        return redacted;
+    }
+    if redacted
         .chars()
-        .filter(|character| !character.is_control() || matches!(character, '\n' | '\t'))
-        .collect()
+        .all(|character| !character.is_control() || matches!(character, '\n' | '\t'))
+    {
+        return redacted;
+    }
+    std::borrow::Cow::Owned(
+        redacted
+            .chars()
+            .filter(|character| !character.is_control() || matches!(character, '\n' | '\t'))
+            .collect(),
+    )
 }
 
 /// The start of `text` within `limit` bytes, ended at a line, and whether anything was left out.

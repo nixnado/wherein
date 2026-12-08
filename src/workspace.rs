@@ -24,7 +24,7 @@ use crate::{
     index::{Source, extensions, share},
     rank::{self, CacheScratch, CachedScan},
     read::{
-        FileStamp, Folders, MAX_FILE_BYTES, folder_of, parallel, read_into, regular_file_stamped,
+        DirCursor, FileStamp, MAX_FILE_BYTES, ReadOutcome, RootDir, folder_of, parallel_indexed,
     },
 };
 
@@ -255,10 +255,14 @@ impl Workspace {
         let limit = share(tracked.len());
         let (mut sources, updates, removed) = self.index_paths(&tracked, &query, limit);
         let untracked = project_files(listing.untracked()?);
+        let unchanged_set =
+            updates.is_empty() && removed.is_empty() && self.entries.len() == tracked.len();
         self.apply_updates(updates, removed);
 
         if untracked.is_empty() {
-            self.prune_to(&tracked);
+            if !unchanged_set {
+                self.prune_to(&tracked);
+            }
             return Ok((query, sources));
         }
         let last = {
@@ -298,8 +302,10 @@ impl Workspace {
         let query = rank::Query::new(question, &extensions(paths));
         let limit = share(paths.len());
         let (sources, updates, removed) = self.index_paths(paths, &query, limit);
+        let unchanged_set =
+            updates.is_empty() && removed.is_empty() && self.entries.len() == paths.len();
         self.apply_updates(updates, removed);
-        if prune_missing || self.entries.len() > MAX_CACHED_ENTRIES {
+        if (prune_missing && !unchanged_set) || self.entries.len() > MAX_CACHED_ENTRIES {
             self.prune_to(paths);
         }
         (query, sources)
@@ -334,42 +340,49 @@ impl Workspace {
             Miss(Option<Source>, CachedFile),
         }
 
-        let root = &self.root;
+        let Some(root_dir) = RootDir::open(&self.root) else {
+            return (Vec::new(), Vec::new(), Vec::new());
+        };
         let entries = &self.entries;
-        let results = parallel(
+        let results = parallel_indexed(
             paths,
             || {
                 (
                     Vec::new(),
                     CacheScratch::default(),
-                    Folders::default(),
+                    root_dir.cursor(),
                     Vec::<&[u8]>::new(),
                 )
             },
-            |(bytes, scratch, folders, hit_names), path| {
-                // Re-verify folder containment on every call so a directory swapped for a symlink
-                // or junction after caching is rejected immediately.
-                if !folders.inside(root, folder_of(path)) {
-                    return Outcome::Skipped {
-                        remove_cached: entries.contains_key(path),
+            |(bytes, scratch, cursor, hit_names), pos, path| {
+                let folder = folder_of(path);
+                let reuse_leaf = paths
+                    .get(pos + 1)
+                    .is_some_and(|next| folder_of(next) == folder);
+                // Fast path when cached: stat without opening, verifying folder containment on
+                // every call via `openat(O_DIRECTORY | O_NOFOLLOW)` or `statat(SYMLINK_NOFOLLOW)`.
+                if let Some(cached) = entries.get(path) {
+                    let Some(stamp) = cursor.stat_regular(path, reuse_leaf) else {
+                        return Outcome::Skipped {
+                            remove_cached: true,
+                        };
                     };
+                    if cached.is_valid(&stamp, limit) {
+                        return Outcome::Hit(cached.materialize(
+                            path,
+                            query,
+                            &mut scratch.rank,
+                            hit_names,
+                        ));
+                    }
                 }
-                let Some((full, stamp)) = regular_file_stamped(root, path) else {
+                let Some(cached) =
+                    build_cached_file(cursor, path, reuse_leaf, limit, bytes, scratch)
+                else {
                     return Outcome::Skipped {
                         remove_cached: entries.contains_key(path),
                     };
                 };
-                if let Some(cached) = entries.get(path)
-                    && cached.is_valid(&stamp, limit)
-                {
-                    return Outcome::Hit(cached.materialize(
-                        path,
-                        query,
-                        &mut scratch.rank,
-                        hit_names,
-                    ));
-                }
-                let cached = build_cached_file(&full, path, stamp, limit, bytes, scratch);
                 let mut miss_names = Vec::new();
                 let source = cached.materialize(path, query, &mut scratch.rank, &mut miss_names);
                 Outcome::Miss(source, cached)
@@ -404,39 +417,40 @@ impl Workspace {
 }
 
 fn build_cached_file(
-    full: &Path,
+    cursor: &mut DirCursor<'_>,
     path: &str,
-    stamp: FileStamp,
+    reuse_leaf: bool,
     limit: usize,
     bytes: &mut Vec<u8>,
     scratch: &mut CacheScratch,
-) -> CachedFile {
-    if stamp.size > MAX_FILE_BYTES {
-        return CachedFile {
+) -> Option<CachedFile> {
+    let (stamp, outcome) = cursor.read_regular_stamped(path, reuse_leaf, limit, bytes)?;
+    match outcome {
+        ReadOutcome::Oversized => Some(CachedFile {
             stamp,
             read_limit: limit,
             kind: CachedKind::Oversized,
-        };
-    }
-    if read_into(full, stamp.size, limit, bytes).is_none() {
-        return CachedFile {
+        }),
+        ReadOutcome::Binary => Some(CachedFile {
             stamp,
             read_limit: limit,
             kind: CachedKind::Binary,
-        };
-    }
-    let mut names: Vec<&[u8]> = Vec::new();
-    each_definition_bytes(path, bytes, |_, name| names.push(name));
-    let defines = rank::defines(&names, &mut scratch.rank);
-    let packed = PackedNames::from_slices(&names);
-    let scan = rank::scan_for_cache(bytes, scratch);
-    CachedFile {
-        stamp,
-        read_limit: limit,
-        kind: CachedKind::Indexed(CachedIndex {
-            defines,
-            names: packed,
-            scan,
         }),
+        ReadOutcome::Text => {
+            let mut names: Vec<&[u8]> = Vec::new();
+            each_definition_bytes(path, bytes, |_, name| names.push(name));
+            let defines = rank::defines(&names, &mut scratch.rank);
+            let packed = PackedNames::from_slices(&names);
+            let scan = rank::scan_for_cache(bytes, scratch);
+            Some(CachedFile {
+                stamp,
+                read_limit: limit,
+                kind: CachedKind::Indexed(CachedIndex {
+                    defines,
+                    names: packed,
+                    scan,
+                }),
+            })
+        }
     }
 }

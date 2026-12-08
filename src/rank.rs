@@ -41,8 +41,60 @@ const K1: f64 = 1.2;
 const B: f64 = 0.75;
 
 static LINK: LazyLock<Regex> = LazyLock::new(|| regex(r"(?i)\b(?:[a-z][a-z0-9+.-]*://|www\.)\S+"));
-static HYPHENATED: LazyLock<Regex> =
-    LazyLock::new(|| regex(r"[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)+"));
+
+/// Necessary prefilter for [`LINK`]: avoids compiling the URL regex when a prompt contains no link
+/// marker at all.
+#[inline]
+fn may_have_link(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if memchr::memmem::find(bytes, b"://").is_some() {
+        return true;
+    }
+    let mut at = 0;
+    while at + 4 <= bytes.len() {
+        let Some(offset) = memchr::memchr2(b'w', b'W', &bytes[at..bytes.len() - 3]) else {
+            return false;
+        };
+        let pos = at + offset;
+        if bytes[pos..pos + 4].eq_ignore_ascii_case(b"www.") {
+            return true;
+        }
+        at = pos + 1;
+    }
+    false
+}
+
+/// Yields hyphenated ASCII phrases matching `[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)+` without
+/// compiling a regex.
+fn each_hyphenated<'a>(text: &'a str, mut each: impl FnMut(&'a str)) {
+    let bytes = text.as_bytes();
+    if memchr::memchr(b'-', bytes).is_none() {
+        return;
+    }
+    let mut at = 0;
+    while at < bytes.len() {
+        if !bytes[at].is_ascii_alphabetic() {
+            at += 1;
+            continue;
+        }
+        let start = at;
+        at += 1;
+        while at < bytes.len() && bytes[at].is_ascii_alphanumeric() {
+            at += 1;
+        }
+        let mut segments = 0usize;
+        while at + 1 < bytes.len() && bytes[at] == b'-' && bytes[at + 1].is_ascii_alphanumeric() {
+            segments += 1;
+            at += 2;
+            while at < bytes.len() && bytes[at].is_ascii_alphanumeric() {
+                at += 1;
+            }
+        }
+        if segments > 0 {
+            each(&text[start..at]);
+        }
+    }
+}
 
 /// Byte classes for ASCII identifier scanning:
 /// `0` = separator (including non-ASCII bytes), `1` = ASCII digit, `2` = ASCII letter or `_`.
@@ -118,12 +170,32 @@ pub(crate) fn terms_of(token: &str, mut each: impl FnMut(String)) {
     });
 }
 
+/// Byte classes for splitting camelCase / snake_case identifiers in one pass:
+/// `0` = `_`, `1` = lowercase ASCII, `2` = uppercase ASCII, `3` = ASCII digit or other.
+const PART_CLASS: [u8; 256] = {
+    let mut table = [3u8; 256];
+    let mut byte = 0usize;
+    while byte < 256 {
+        let ch = byte as u8;
+        if ch == b'_' {
+            table[byte] = 0;
+        } else if ch.is_ascii_lowercase() {
+            table[byte] = 1;
+        } else if ch.is_ascii_uppercase() {
+            table[byte] = 2;
+        }
+        byte += 1;
+    }
+    table
+};
+
 /// Calls `each` with the raw terms of `token` (before [`normalized`]) without allocating.
 #[inline]
 pub(crate) fn each_raw_bytes<'a>(token: &'a [u8], mut each: impl FnMut(&'a [u8])) {
-    if token.len() >= 3 {
+    let len = token.len();
+    if len >= 3 {
         let mut from = 0;
-        let mut to = token.len();
+        let mut to = len;
         while from < to && token[from] == b'_' {
             from += 1;
         }
@@ -133,10 +205,6 @@ pub(crate) fn each_raw_bytes<'a>(token: &'a [u8], mut each: impl FnMut(&'a [u8])
         if to - from >= 3 {
             each(&token[from..to]);
         }
-    }
-    // Most words are one part, as `self` or `input`.
-    if token.iter().all(u8::is_ascii_lowercase) {
-        return;
     }
     let mut first_part: Option<(usize, usize)> = None;
     let mut multiple = false;
@@ -158,29 +226,40 @@ pub(crate) fn each_raw_bytes<'a>(token: &'a [u8], mut each: impl FnMut(&'a [u8])
         }
     };
 
-    let mut start: Option<usize> = None;
-    for at in 0..=token.len() {
-        let here = token.get(at).copied();
-        if here.is_none_or(|byte| byte == b'_') {
-            if let Some(from) = start.take() {
-                emit_part(from, at);
+    let mut at = 0usize;
+    while at < len {
+        // Skip underscores.
+        if PART_CLASS[usize::from(token[at])] == 0 {
+            at += 1;
+            continue;
+        }
+        let from = at;
+        let mut prev_class = PART_CLASS[usize::from(token[at])];
+        at += 1;
+        while at < len {
+            let cur_class = PART_CLASS[usize::from(token[at])];
+            if cur_class == 0 {
+                break;
             }
-            continue;
+            // Boundary on: lower->upper (1->2), upper->upper followed by lower (2->2 + next 1),
+            // or alpha<->digit (prev_class == 3 != (cur_class == 3)).
+            let boundary = (prev_class == 1 && cur_class == 2)
+                || ((prev_class == 3) != (cur_class == 3))
+                || (prev_class == 2
+                    && cur_class == 2
+                    && at + 1 < len
+                    && PART_CLASS[usize::from(token[at + 1])] == 1);
+            if boundary {
+                break;
+            }
+            prev_class = cur_class;
+            at += 1;
         }
-        let Some(from) = start else {
-            start = Some(at);
-            continue;
-        };
-        let (before, here) = (token[at - 1], token[at]);
-        let next_lower = token.get(at + 1).is_some_and(u8::is_ascii_lowercase);
-        let boundary = at > from
-            && ((before.is_ascii_lowercase() && here.is_ascii_uppercase())
-                || (before.is_ascii_uppercase() && here.is_ascii_uppercase() && next_lower)
-                || (before.is_ascii_alphabetic() != here.is_ascii_alphabetic()));
-        if boundary {
-            emit_part(from, at);
-            start = Some(at);
+        // Fast exit: the whole token was one single part (most identifiers).
+        if from == 0 && at == len {
+            return;
         }
+        emit_part(from, at);
     }
 }
 
@@ -206,15 +285,19 @@ pub(crate) struct Query {
 impl Query {
     pub fn new(text: &str, extensions: &HashSet<String>) -> Self {
         let text: String = text.chars().take(MAX_QUERY_CHARS).collect();
-        let lower = LINK.replace_all(&text, " ").to_lowercase();
+        let lower = if may_have_link(&text) {
+            LINK.replace_all(&text, " ").to_lowercase()
+        } else {
+            text.to_lowercase()
+        };
         let mut terms: Vec<String> = Vec::new();
         // "read-only" in a question is most likely `read_only` in the code.
-        for phrase in HYPHENATED.find_iter(&lower) {
-            let joined = normalized(&phrase.as_str().replace('-', "_"));
+        each_hyphenated(&lower, |phrase| {
+            let joined = normalized(&phrase.replace('-', "_"));
             if joined.len() >= 3 && !terms.contains(&joined) {
                 terms.push(joined);
             }
-        }
+        });
         for token in tokens(&lower) {
             terms_of(token, |term| {
                 // Naming a file type, as in "configuration.nix", says nothing about which file is
@@ -415,7 +498,7 @@ pub(crate) fn term_fingerprint(bytes: &[u8]) -> u64 {
 
 /// Whether a question holds a link, which a reply cannot open.
 pub fn has_link(text: &str) -> bool {
-    LINK.is_match(text)
+    may_have_link(text) && LINK.is_match(text)
 }
 
 /// Why a file matches, in the words an agent is told.
@@ -483,11 +566,40 @@ impl Owners {
     }
 }
 
+/// Fixed-capacity inline frequency array for up to [`MAX_TERMS`] query terms, avoiding a heap
+/// allocation per indexed file.
+#[derive(Clone, Copy)]
+pub(crate) struct Frequencies {
+    values: [u32; MAX_TERMS],
+    len: u8,
+}
+
+impl Frequencies {
+    #[inline]
+    pub(crate) fn zeros(len: usize) -> Self {
+        debug_assert!(len <= MAX_TERMS);
+        Self {
+            values: [0; MAX_TERMS],
+            len: len as u8,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[u32] {
+        &self.values[..usize::from(self.len)]
+    }
+
+    #[inline]
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u32] {
+        &mut self.values[..usize::from(self.len)]
+    }
+}
+
 /// What one file's text says about a question: how often each question term appears, how many
 /// identifiers it has, and the identifiers it uses that may name another file's definition. The
 /// text itself is not kept, so the index of a large project stays small.
 pub(crate) struct Scan {
-    pub(crate) frequencies: Vec<u32>,
+    pub(crate) frequencies: Frequencies,
     pub(crate) length: u32,
     /// Fingerprints of its distinct identifiers of four or more characters.
     pub(crate) identifiers: Arc<[u64]>,
@@ -504,14 +616,16 @@ pub(crate) struct CachedScan {
 impl CachedScan {
     /// Materializes a [`Scan`] for `query` without re-reading or re-scanning the file.
     pub(crate) fn to_scan(&self, query: &Query) -> Scan {
-        let frequencies = query.term_hashes[..query.terms.len()]
-            .iter()
-            .map(|&hash| {
-                self.term_counts
-                    .binary_search_by_key(&hash, |&(key, _)| key)
-                    .map_or(0, |index| self.term_counts[index].1)
-            })
-            .collect();
+        let mut frequencies = Frequencies::zeros(query.terms.len());
+        let out = frequencies.as_mut_slice();
+        for (dst, &hash) in out.iter_mut().zip(&query.term_hashes[..query.terms.len()]) {
+            if let Ok(index) = self
+                .term_counts
+                .binary_search_by_key(&hash, |&(key, _)| key)
+            {
+                *dst = self.term_counts[index].1;
+            }
+        }
         Scan {
             frequencies,
             length: self.length,
@@ -549,6 +663,7 @@ struct SeenTable {
     slots: Vec<SeenSlot>,
     generation: u32,
     count: usize,
+    limit: usize,
 }
 
 impl Default for SeenTable {
@@ -564,6 +679,7 @@ impl Default for SeenTable {
             ],
             generation: 1,
             count: 0,
+            limit: 512,
         }
     }
 }
@@ -585,14 +701,13 @@ impl SeenTable {
 
     #[inline(always)]
     fn probe_or_insert(&mut self, key: u64) -> SeenState {
-        let len = self.slots.len();
-        let mask = len - 1;
+        let mask = self.slots.len() - 1;
         let generation = self.generation;
         let mut index = (key as usize) & mask;
         loop {
             let slot = &mut self.slots[index];
             if slot.generation != generation {
-                if (self.count + 1) * 2 > len {
+                if self.count >= self.limit {
                     return SeenState::New(self.grow_and_insert(key));
                 }
                 *slot = SeenSlot {
@@ -647,6 +762,7 @@ impl SeenTable {
             hit: false,
         };
         self.count += 1;
+        self.limit = new_len / 2;
         self.slots = new_slots;
         index
     }
@@ -792,7 +908,8 @@ pub(crate) fn defines(names: &[&[u8]], scratch: &mut Scratch) -> Arc<[u64]> {
 
 pub(crate) fn scan(bytes: &[u8], query: &Query, scratch: &mut Scratch) -> Scan {
     let has_terms = !query.terms.is_empty();
-    let mut frequencies = vec![0u32; query.terms.len()];
+    let mut frequencies = Frequencies::zeros(query.terms.len());
+    let freqs = frequencies.as_mut_slice();
     let mut length = 0u32;
     let Scratch { seen, idents, .. } = scratch;
     seen.clear();
@@ -800,13 +917,22 @@ pub(crate) fn scan(bytes: &[u8], query: &Query, scratch: &mut Scratch) -> Scan {
     let len = bytes.len();
     let mut at = 0;
     while at < len {
-        if IDENT_CLASS[usize::from(bytes[at])] != 2 {
+        let first_byte = bytes[at];
+        if IDENT_CLASS[usize::from(first_byte)] != 2 {
             at += 1;
             continue;
         }
         let start = at;
+        let mut min_byte = first_byte;
         at += 1;
-        while at < len && IDENT_CLASS[usize::from(bytes[at])] != 0 {
+        while at < len {
+            let byte = bytes[at];
+            if IDENT_CLASS[usize::from(byte)] == 0 {
+                break;
+            }
+            if byte < min_byte {
+                min_byte = byte;
+            }
             at += 1;
         }
         length += 1;
@@ -817,17 +943,37 @@ pub(crate) fn scan(bytes: &[u8], query: &Query, scratch: &mut Scratch) -> Scan {
             match seen.probe_or_insert(print) {
                 SeenState::New(slot_index) => {
                     idents.push(print);
-                    if has_terms && query.count_token(tok, &mut frequencies) {
-                        seen.mark_hit(slot_index);
+                    if has_terms {
+                        // Every split trigger (`_`, `A-Z`, `0-9`) is `< b'a'`; all-lowercase
+                        // tokens cannot split, so test the whole token directly via prefix masks.
+                        let hit = if min_byte >= b'a' {
+                            if let Some(index) = query.position_bytes(tok) {
+                                freqs[index] = freqs[index].saturating_add(1);
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            query.count_token(tok, freqs)
+                        };
+                        if hit {
+                            seen.mark_hit(slot_index);
+                        }
                     }
                 }
                 SeenState::Seen(true) => {
-                    query.count_token(tok, &mut frequencies);
+                    if min_byte >= b'a' {
+                        if let Some(index) = query.position_bytes(tok) {
+                            freqs[index] = freqs[index].saturating_add(1);
+                        }
+                    } else {
+                        query.count_token(tok, freqs);
+                    }
                 }
                 SeenState::Seen(false) => {}
             }
         } else if tok_len == 3 && has_terms {
-            query.count_three(&bytes[start..at], &mut frequencies);
+            query.count_three(&bytes[start..at], freqs);
         }
     }
     let identifiers = Arc::from(idents.as_slice());
@@ -1206,7 +1352,7 @@ pub(crate) fn rank_with_focus(sources: &[Source], question: &Query, focus: &[Str
         if let Some(scan) = &source.scan {
             docs += 1;
             total_len += u64::from(scan.length);
-            for (term, &freq) in scan.frequencies.iter().enumerate() {
+            for (term, &freq) in scan.frequencies.as_slice().iter().enumerate() {
                 if freq > 0 {
                     frequency_in[term] += 1;
                 }
@@ -1290,7 +1436,7 @@ pub(crate) fn rank_with_focus(sources: &[Source], question: &Query, focus: &[Str
             let length = f64::from(scan.length);
             let mut content = 0.0;
             let mut strongest: Option<(f64, usize)> = None;
-            for (term, &frequency) in scan.frequencies.iter().enumerate() {
+            for (term, &frequency) in scan.frequencies.as_slice().iter().enumerate() {
                 if frequency == 0 {
                     continue;
                 }
@@ -1447,7 +1593,7 @@ mod tests {
         let mut scratch = Scratch::default();
         let scanned = scan(text.as_bytes(), &query, &mut scratch);
         // tax appears 4 times (tax, Tax, TAX, and inside tax_cents); refund 2 times; retry 2 times.
-        assert_eq!(scanned.frequencies, [4, 2, 2]);
+        assert_eq!(scanned.frequencies.as_slice(), [4, 2, 2]);
         assert_eq!(scanned.length, 8);
     }
 
@@ -1471,7 +1617,11 @@ mod tests {
             let query = Query::new(prompt, &HashSet::new());
             let direct = scan(corpus.as_bytes(), &query, &mut direct_scratch);
             let from_cache = cached.to_scan(&query);
-            assert_eq!(from_cache.frequencies, direct.frequencies, "{prompt}");
+            assert_eq!(
+                from_cache.frequencies.as_slice(),
+                direct.frequencies.as_slice(),
+                "{prompt}"
+            );
             assert_eq!(from_cache.length, direct.length, "{prompt}");
             assert_eq!(from_cache.identifiers, direct.identifiers, "{prompt}");
         }
@@ -1482,5 +1632,22 @@ mod tests {
         let extensions = HashSet::from(["nix".to_owned()]);
         let query = Query::new("add btop to configuration.nix", &extensions);
         assert_eq!(query.terms, ["btop", "configuration"]);
+    }
+
+    #[test]
+    fn hyphenated_scanner_matches_reference_regex() {
+        let reference = regex(r"[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)+");
+        for sample in [
+            "read-only and end-to-end-test with a-1-b2",
+            "-leading - -double--dash trailing- 123-abc",
+            "HTTP-2-client foo-bar-baz x-y",
+            "no hyphens here at all",
+            "café-bar a-b_c-d",
+        ] {
+            let expected: Vec<&str> = reference.find_iter(sample).map(|m| m.as_str()).collect();
+            let mut actual = Vec::new();
+            each_hyphenated(sample, |phrase| actual.push(phrase));
+            assert_eq!(actual, expected, "{sample:?}");
+        }
     }
 }

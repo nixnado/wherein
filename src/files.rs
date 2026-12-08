@@ -20,7 +20,7 @@ fn ascii_lower(path: &str) -> Cow<'_, str> {
 /// file is neither read nor listed.
 pub(crate) fn private(path: &str) -> bool {
     let lower = ascii_lower(path);
-    credential_like_lower(&lower) || generated_lower(&lower)
+    private_lower(&lower)
 }
 
 /// Whether a path is likely to hold a credential: key and secret folders, files and extensions.
@@ -29,75 +29,111 @@ pub fn credential_like(path: &str) -> bool {
     credential_like_lower(&lower)
 }
 
-fn credential_like_lower(lower: &str) -> bool {
-    let name = lower.rsplit('/').next().unwrap_or_default();
-    lower.split('/').any(|part| {
-        matches!(
-            part,
-            ".ssh"
-                | ".aws"
-                | ".gnupg"
-                | ".kube"
-                | ".docker"
-                | ".terraform"
-                | ".azure"
-                | ".oci"
-                | "gcloud"
-                | ".password-store"
-        )
-    }) || ["id_rsa", "id_dsa", "id_ed25519", "id_ecdsa", ".env"]
-        .iter()
-        .any(|prefix| name.starts_with(prefix))
-        || matches!(
-            name,
-            ".netrc"
-                | ".npmrc"
-                | ".pypirc"
-                | ".git-credentials"
-                | "credentials.json"
-                | ".pgpass"
-                | ".my.cnf"
-                | ".s3cfg"
-                | ".boto"
-                | ".vault-token"
-                | ".dockercfg"
-                | ".yarnrc.yml"
-                | "auth.json"
-                | "kubeconfig"
-        )
-        || ["secret", "credential", "password", "passwd"]
-            .iter()
-            .any(|word| name.contains(word))
-        || [
-            ".pem",
-            ".key",
-            ".p12",
-            ".pfx",
-            ".age",
-            ".gpg",
-            ".asc",
-            ".kdbx",
-            ".keystore",
-            ".jks",
-            ".tfstate",
-            ".tfvars",
-            ".ppk",
-            ".p8",
-            ".keychain",
-            ".keychain-db",
-            ".ovpn",
-        ]
-        .iter()
-        .any(|suffix| name.ends_with(suffix))
+#[inline]
+fn is_credential_dir(part: &str) -> bool {
+    matches!(
+        part,
+        ".ssh"
+            | ".aws"
+            | ".gnupg"
+            | ".kube"
+            | ".docker"
+            | ".terraform"
+            | ".azure"
+            | ".oci"
+            | "gcloud"
+            | ".password-store"
+    )
 }
 
-/// Dependencies, stores and lock files: not worth a model's attention.
-fn generated_lower(lower: &str) -> bool {
-    let name = lower.rsplit('/').next().unwrap_or_default();
-    lower.split('/').any(|part| part == "node_modules")
-        || [".sqlite", ".db", ".lock", "-lock.json", "-lock.yaml"]
-            .iter()
-            .any(|suffix| name.ends_with(suffix))
+#[inline]
+fn is_credential_name(name: &str) -> bool {
+    if name.starts_with(".env")
+        || name.starts_with("id_rsa")
+        || name.starts_with("id_dsa")
+        || name.starts_with("id_ed25519")
+        || name.starts_with("id_ecdsa")
+    {
+        return true;
+    }
+    if matches!(
+        name,
+        ".netrc"
+            | ".npmrc"
+            | ".pypirc"
+            | ".git-credentials"
+            | "credentials.json"
+            | ".pgpass"
+            | ".my.cnf"
+            | ".s3cfg"
+            | ".boto"
+            | ".vault-token"
+            | ".dockercfg"
+            | ".yarnrc.yml"
+            | "auth.json"
+            | "kubeconfig"
+    ) {
+        return true;
+    }
+    if let Some((_, ext)) = name.rsplit_once('.')
+        && matches!(
+            ext,
+            "pem"
+                | "key"
+                | "p12"
+                | "pfx"
+                | "age"
+                | "gpg"
+                | "asc"
+                | "kdbx"
+                | "keystore"
+                | "jks"
+                | "tfstate"
+                | "tfvars"
+                | "ppk"
+                | "p8"
+                | "keychain"
+                | "keychain-db"
+                | "ovpn"
+        )
+    {
+        return true;
+    }
+    name.contains("secret")
+        || name.contains("credential")
+        || name.contains("password")
+        || name.contains("passwd")
+}
+
+#[inline]
+fn is_generated_name(name: &str) -> bool {
+    if let Some((_, ext)) = name.rsplit_once('.') {
+        match ext {
+            "sqlite" | "db" | "lock" => return true,
+            "json" => return name.ends_with("-lock.json"),
+            "yaml" => return name.ends_with("-lock.yaml"),
+            _ => {}
+        }
+    }
+    false
+}
+
+fn credential_like_lower(lower: &str) -> bool {
+    let name = lower.rsplit_once('/').map_or(lower, |(_, file)| file);
+    if is_credential_name(name) {
+        return true;
+    }
+    lower.split('/').any(is_credential_dir)
+}
+
+fn private_lower(lower: &str) -> bool {
+    let name = lower.rsplit_once('/').map_or(lower, |(_, file)| file);
+    if is_generated_name(name) || is_credential_name(name) {
+        return true;
+    }
+    lower
+        .split('/')
+        .any(|part| part == "node_modules" || is_credential_dir(part))
 }
 
 /// Whether a path is a plain path inside the project: relative, with no `..`, `.` or empty part

@@ -42,3 +42,7 @@ required-features = ["cli"]
 
 [package.metadata.docs.rs]
 all-features = true
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

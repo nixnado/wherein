@@ -190,8 +190,20 @@ fn scan_method_before_paren(line: &[u8], at: usize, allow_no_return_type: bool) 
     for &byte in prefix {
         if matches!(
             byte,
-            b'=' | b';' | b'"' | b'\'' | b'+' | b'-' | b'/' | b'!' | b'|' | b'^' | b'%' | b'{'
-                | b'}' | b'(' | b')'
+            b'=' | b';'
+                | b'"'
+                | b'\''
+                | b'+'
+                | b'-'
+                | b'/'
+                | b'!'
+                | b'|'
+                | b'^'
+                | b'%'
+                | b'{'
+                | b'}'
+                | b'('
+                | b')'
         ) {
             return None;
         }
@@ -299,8 +311,9 @@ pub(super) fn scan_kotlin(line: &[u8]) -> Option<&[u8]> {
             b'a' => eat_keyword_ws(line, at, b"abstract")
                 .or_else(|| eat_keyword_ws(line, at, b"annotation"))
                 .or_else(|| eat_keyword_ws(line, at, b"actual")),
-            b's' => eat_keyword_ws(line, at, b"sealed")
-                .or_else(|| eat_keyword_ws(line, at, b"suspend")),
+            b's' => {
+                eat_keyword_ws(line, at, b"sealed").or_else(|| eat_keyword_ws(line, at, b"suspend"))
+            }
             b'd' => eat_keyword_ws(line, at, b"data"),
             b'v' => eat_keyword_ws(line, at, b"value"),
             b'e' => eat_keyword_ws(line, at, b"enum")
@@ -334,8 +347,8 @@ pub(super) fn scan_kotlin(line: &[u8]) -> Option<&[u8]> {
             pos = skip_ws(line, end);
         }
         // Handle extension receivers such as `List<T>.secondOrNull(`.
-        let header_end = memchr::memchr(b'(', &line[pos..])
-            .map_or(line.len(), |offset| pos + offset);
+        let header_end =
+            memchr::memchr(b'(', &line[pos..]).map_or(line.len(), |offset| pos + offset);
         let header = &line[pos..header_end];
         let name_at = memchr::memrchr(b'.', header).map_or(pos, |dot| pos + dot + 1);
         return read_ascii_ident(line, name_at);
@@ -364,28 +377,29 @@ pub(super) fn scan_csharp(line: &[u8]) -> Option<&[u8]> {
     }
     let mut had_modifier = false;
     while let Some(&byte) = line.get(at) {
-        let next = match byte {
-            b'p' => eat_keyword_ws(line, at, b"public")
-                .or_else(|| eat_keyword_ws(line, at, b"private"))
-                .or_else(|| eat_keyword_ws(line, at, b"protected"))
-                .or_else(|| eat_keyword_ws(line, at, b"partial")),
-            b'i' => eat_keyword_ws(line, at, b"internal"),
-            b's' => eat_keyword_ws(line, at, b"static")
-                .or_else(|| eat_keyword_ws(line, at, b"sealed")),
-            b'r' => eat_keyword_ws(line, at, b"readonly")
-                .or_else(|| eat_keyword_ws(line, at, b"ref"))
-                .or_else(|| eat_keyword_ws(line, at, b"required")),
-            b'a' => eat_keyword_ws(line, at, b"abstract")
-                .or_else(|| eat_keyword_ws(line, at, b"async")),
-            b'v' => eat_keyword_ws(line, at, b"virtual")
-                .or_else(|| eat_keyword_ws(line, at, b"volatile")),
-            b'o' => eat_keyword_ws(line, at, b"override"),
-            b'e' => eat_keyword_ws(line, at, b"extern"),
-            b'u' => eat_keyword_ws(line, at, b"unsafe"),
-            b'n' => eat_keyword_ws(line, at, b"new"),
-            b'f' => eat_keyword_ws(line, at, b"file"),
-            _ => None,
-        };
+        let next =
+            match byte {
+                b'p' => eat_keyword_ws(line, at, b"public")
+                    .or_else(|| eat_keyword_ws(line, at, b"private"))
+                    .or_else(|| eat_keyword_ws(line, at, b"protected"))
+                    .or_else(|| eat_keyword_ws(line, at, b"partial")),
+                b'i' => eat_keyword_ws(line, at, b"internal"),
+                b's' => eat_keyword_ws(line, at, b"static")
+                    .or_else(|| eat_keyword_ws(line, at, b"sealed")),
+                b'r' => eat_keyword_ws(line, at, b"readonly")
+                    .or_else(|| eat_keyword_ws(line, at, b"ref"))
+                    .or_else(|| eat_keyword_ws(line, at, b"required")),
+                b'a' => eat_keyword_ws(line, at, b"abstract")
+                    .or_else(|| eat_keyword_ws(line, at, b"async")),
+                b'v' => eat_keyword_ws(line, at, b"virtual")
+                    .or_else(|| eat_keyword_ws(line, at, b"volatile")),
+                b'o' => eat_keyword_ws(line, at, b"override"),
+                b'e' => eat_keyword_ws(line, at, b"extern"),
+                b'u' => eat_keyword_ws(line, at, b"unsafe"),
+                b'n' => eat_keyword_ws(line, at, b"new"),
+                b'f' => eat_keyword_ws(line, at, b"file"),
+                _ => None,
+            };
         if let Some(after) = next {
             had_modifier = true;
             at = after;
@@ -505,8 +519,9 @@ pub(super) fn scan_swift(line: &[u8]) -> Option<&[u8]> {
             b'i' => eat_keyword_ws(line, at, b"internal")
                 .or_else(|| eat_keyword_ws(line, at, b"indirect"))
                 .or_else(|| eat_keyword_ws(line, at, b"isolated")),
-            b'o' => eat_keyword_ws(line, at, b"open")
-                .or_else(|| eat_keyword_ws(line, at, b"override")),
+            b'o' => {
+                eat_keyword_ws(line, at, b"open").or_else(|| eat_keyword_ws(line, at, b"override"))
+            }
             b's' => eat_keyword_ws(line, at, b"static"),
             b'm' => eat_keyword_ws(line, at, b"mutating"),
             b'n' => eat_keyword_ws(line, at, b"nonmutating")
@@ -543,8 +558,9 @@ pub(super) fn scan_swift(line: &[u8]) -> Option<&[u8]> {
         Some(b'f') => eat_keyword_ws(line, at, b"func"),
         Some(b'c') => eat_keyword_ws(line, at, b"class"),
         Some(b's') => eat_keyword_ws(line, at, b"struct"),
-        Some(b'e') => eat_keyword_ws(line, at, b"enum")
-            .or_else(|| eat_keyword_ws(line, at, b"extension")),
+        Some(b'e') => {
+            eat_keyword_ws(line, at, b"enum").or_else(|| eat_keyword_ws(line, at, b"extension"))
+        }
         Some(b'p') => eat_keyword_ws(line, at, b"protocol"),
         Some(b'a') => eat_keyword_ws(line, at, b"actor"),
         Some(b't') => eat_keyword_ws(line, at, b"typealias"),
@@ -601,7 +617,10 @@ pub(super) fn scan_ruby(line: &[u8]) -> Option<&[u8]> {
 pub(super) fn scan_php(line: &[u8]) -> Option<&[u8]> {
     let mut at = skip_ws(line, 0);
     let first = *line.get(at)?;
-    if !matches!(first, b'p' | b's' | b'a' | b'f' | b'r' | b'c' | b'i' | b't' | b'e') {
+    if !matches!(
+        first,
+        b'p' | b's' | b'a' | b'f' | b'r' | b'c' | b'i' | b't' | b'e'
+    ) {
         return None;
     }
     while let Some(&byte) = line.get(at) {
@@ -755,8 +774,9 @@ pub(super) fn scan_scala(line: &[u8]) -> Option<&[u8]> {
     let after_kw = match line.get(at).copied() {
         Some(b'd') => eat_keyword_ws(line, at, b"def"),
         Some(b'c') => eat_keyword_ws(line, at, b"class"),
-        Some(b't') => eat_keyword_ws(line, at, b"trait")
-            .or_else(|| eat_keyword_ws(line, at, b"type")),
+        Some(b't') => {
+            eat_keyword_ws(line, at, b"trait").or_else(|| eat_keyword_ws(line, at, b"type"))
+        }
         Some(b'o') => eat_keyword_ws(line, at, b"object"),
         Some(b'e') => eat_keyword_ws(line, at, b"enum"),
         _ => None,
@@ -904,8 +924,9 @@ pub(super) fn scan_graphql(line: &[u8]) -> Option<&[u8]> {
     }
     let after = match *line.get(at)? {
         b't' => eat_keyword_ws(line, at, b"type"),
-        b'i' => eat_keyword_ws(line, at, b"interface")
-            .or_else(|| eat_keyword_ws(line, at, b"input")),
+        b'i' => {
+            eat_keyword_ws(line, at, b"interface").or_else(|| eat_keyword_ws(line, at, b"input"))
+        }
         b'e' => eat_keyword_ws(line, at, b"enum"),
         b'u' => eat_keyword_ws(line, at, b"union"),
         b's' => eat_keyword_ws(line, at, b"scalar")
@@ -1123,28 +1144,49 @@ typealias Cents = Int64
                 "billing.rb",
                 "module Billing\n  class Refund < Base\n    class << self\n    end\n    def self.from_env; end\n    def valid?; true; end\n  end\nend\n"
             ),
-            owned(&[(1, "Billing"), (2, "Refund"), (5, "from_env"), (6, "valid?")])
+            owned(&[
+                (1, "Billing"),
+                (2, "Refund"),
+                (5, "from_env"),
+                (6, "valid?")
+            ])
         );
         assert_eq!(
             found(
                 "Invoice.php",
                 "final class Invoice {\n    public static function roundCents(int $x): int {}\n    function &getRef() {}\n}\ntrait Retryable {}\n"
             ),
-            owned(&[(1, "Invoice"), (2, "roundCents"), (3, "getRef"), (5, "Retryable")])
+            owned(&[
+                (1, "Invoice"),
+                (2, "roundCents"),
+                (3, "getRef"),
+                (5, "Retryable")
+            ])
         );
         assert_eq!(
             found(
                 "retry.zig",
                 "pub const RetryConfig = struct {};\nconst Status = enum {};\nconst local_x = 42;\npub fn roundCents(x: u64) u64 {}\nexport extern \"C\" fn c_round(x: i32) i32 {}\n"
             ),
-            owned(&[(1, "RetryConfig"), (2, "Status"), (4, "roundCents"), (5, "c_round")])
+            owned(&[
+                (1, "RetryConfig"),
+                (2, "Status"),
+                (4, "roundCents"),
+                (5, "c_round")
+            ])
         );
         assert_eq!(
             found(
                 "Ledger.scala",
                 "sealed trait Payment\ncase class Refund(cents: Long)\nobject Ledger {\n  private[billing] override def roundCents(x: Long): Long = x\n}\nopaque type Cents = Long\n"
             ),
-            owned(&[(1, "Payment"), (2, "Refund"), (3, "Ledger"), (4, "roundCents"), (6, "Cents")])
+            owned(&[
+                (1, "Payment"),
+                (2, "Refund"),
+                (3, "Ledger"),
+                (4, "roundCents"),
+                (6, "Cents")
+            ])
         );
         assert_eq!(
             found(
