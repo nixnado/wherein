@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 
 //! Which files of a project a question is about, and what of them to put in front of a language
 //! model, in well under a second for a project of thousands of files and with no index to build
@@ -51,6 +51,7 @@
 
 #![warn(missing_docs)]
 
+mod config;
 mod context;
 mod definitions;
 mod excerpt;
@@ -64,6 +65,7 @@ mod workspace;
 
 use std::{fmt, fs, path::Path};
 
+pub use config::{Config, ConfigError};
 pub use excerpt::Shown;
 pub use files::{credential_like, project_files};
 pub use git::git_files;
@@ -233,10 +235,23 @@ pub fn gather_focused(
     focus: &[String],
     budget: Budget,
 ) -> Result<Selection, Error> {
+    gather_with_config(root, files, question, focus, budget, &Config::default())
+}
+
+/// Like [`gather_focused`], applying explicit user-supplied [`Config`] path exclusions and
+/// redaction rules. Configuration is never loaded automatically from inside `root`.
+pub fn gather_with_config(
+    root: &Path,
+    files: Files,
+    question: &str,
+    focus: &[String],
+    budget: Budget,
+    config: &Config,
+) -> Result<Selection, Error> {
     let root = fs::canonicalize(root).map_err(|_| Error::Root)?;
-    let (query, sources) = index::load(&root, files, question)?;
-    Ok(context::build_with_focus(
-        &root, &query, &sources, focus, budget,
+    let (query, sources) = index::load_with_config(&root, files, question, config)?;
+    Ok(context::build_with_config(
+        &root, &query, &sources, focus, budget, config,
     ))
 }
 
@@ -252,8 +267,20 @@ pub fn rank_focused(
     question: &str,
     focus: &[String],
 ) -> Result<Vec<Ranked>, Error> {
+    rank_with_config(root, files, question, focus, &Config::default())
+}
+
+/// Like [`rank_focused`], applying explicit user-supplied [`Config`] path exclusions and redaction
+/// rules. Configuration is never loaded automatically from inside `root`.
+pub fn rank_with_config(
+    root: &Path,
+    files: Files,
+    question: &str,
+    focus: &[String],
+    config: &Config,
+) -> Result<Vec<Ranked>, Error> {
     let root = fs::canonicalize(root).map_err(|_| Error::Root)?;
-    let (query, sources) = index::load(&root, files, question)?;
+    let (query, sources) = index::load_with_config(&root, files, question, config)?;
     let ranking = rank::rank_with_focus(&sources, &query, focus);
     Ok(ranking
         .order(&sources)
@@ -261,7 +288,9 @@ pub fn rank_focused(
         .map(|index| Ranked {
             path: sources[index].path.clone(),
             score: ranking.rank[index],
-            reason: ranking.reason[index].as_ref().map(rank::Reason::describe),
+            reason: ranking.reason[index]
+                .as_ref()
+                .map(|why| why.describe_with(config)),
         })
         .collect())
 }

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 
 //! The files Git would let a person see in a project: tracked ones and untracked ones it does not
 //! ignore.
@@ -15,10 +15,14 @@ use std::{
     process::{Child, Command, Stdio},
 };
 
-use crate::Error;
+use crate::{Error, files::MAX_LISTED, read::open_read};
 
 /// A larger index is left to Git.
 const MAX_INDEX_BYTES: u64 = 256 * 1024 * 1024;
+/// A larger Git config file is left to Git instead of read into memory.
+const MAX_CONFIG_BYTES: u64 = 64 * 1024;
+/// Minimum encoded size of one Git index entry (fixed header + NUL), used to bound preallocation.
+const MIN_INDEX_ENTRY_BYTES: usize = 63;
 /// The length of the checksum that ends an index of a SHA-1 repository.
 const CHECKSUM_BYTES: usize = 20;
 /// Settings in the environment that change where Git finds a repository, its work tree or its
@@ -207,8 +211,10 @@ fn tracked_inner(root: &Path, is_canonical: bool) -> Option<Vec<String>> {
         None => git.clone(),
     };
     for config in [common.join("config"), git.join("config.worktree")] {
-        let Ok(text) = fs::read(&config) else {
-            continue;
+        let text = match fs::symlink_metadata(&config) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Ok(_) => read_bounded(&config, MAX_CONFIG_BYTES)?,
+            Err(_) => return None,
         };
         let text = String::from_utf8_lossy(&text).to_ascii_lowercase();
         if ["worktree", "objectformat", "include"]
@@ -219,11 +225,13 @@ fn tracked_inner(root: &Path, is_canonical: bool) -> Option<Vec<String>> {
         }
     }
 
-    let index = match fs::File::open(git.join("index")) {
-        Ok(file) => file,
+    let index_path = git.join("index");
+    let index = match fs::symlink_metadata(&index_path) {
+        Ok(metadata) if metadata.is_file() => open_read(&index_path).ok()?,
         // A repository with nothing added yet has no index.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
-        Err(_) => return None,
+        // A symlink, pipe or device at `.git/index` is never opened here.
+        _ => return None,
     };
     let mut bytes = Vec::new();
     index
@@ -233,7 +241,12 @@ fn tracked_inner(root: &Path, is_canonical: bool) -> Option<Vec<String>> {
     if bytes.len() as u64 > MAX_INDEX_BYTES {
         return None;
     }
-    let mut files = Vec::with_capacity(usize::try_from(count_hint(&bytes)).unwrap_or(0));
+    let max_possible = bytes.len() / MIN_INDEX_ENTRY_BYTES;
+    let hint = usize::try_from(count_hint(&bytes))
+        .unwrap_or(0)
+        .min(max_possible)
+        .min(MAX_LISTED * 4);
+    let mut files = Vec::with_capacity(hint);
     each_entry(&bytes, |path| {
         if let Some(path) = path.strip_prefix(under.as_bytes())
             && let Ok(path) = std::str::from_utf8(path)
@@ -266,15 +279,25 @@ fn repository(root: &Path) -> Option<(PathBuf, PathBuf)> {
     None
 }
 
+/// Reads a small regular file up to `limit` bytes without following symlinks or blocking on pipes.
+/// Returns `None` if the file is missing, non-regular, or larger than `limit`.
+fn read_bounded(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > limit {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    open_read(path)
+        .ok()?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= limit).then_some(bytes)
+}
+
 /// A small text file, such as a `.git` file naming the Git folder.
 fn read_small(path: &Path) -> Option<String> {
-    let mut text = String::new();
-    fs::File::open(path)
-        .ok()?
-        .take(4096)
-        .read_to_string(&mut text)
-        .ok()?;
-    Some(text)
+    String::from_utf8(read_bounded(path, 4096)?).ok()
 }
 
 fn count_hint(index: &[u8]) -> u32 {
@@ -462,6 +485,20 @@ mod tests {
         assert!(each_entry(&split, |_| ()).is_none());
 
         git(root, &["config", "core.worktree", "/elsewhere"]);
+        assert_eq!(tracked(root), None);
+    }
+
+    #[test]
+    fn a_crafted_index_with_huge_entry_count_does_not_overallocate() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let root = folder.path();
+        git(root, &["init", "-q"]);
+        // Valid DIRC v2 magic with count = u32::MAX (4 billion entries) in a 32-byte file.
+        let mut crafted = vec![0u8; 32];
+        crafted[..4].copy_from_slice(b"DIRC");
+        crafted[4..8].copy_from_slice(&2u32.to_be_bytes());
+        crafted[8..12].copy_from_slice(&u32::MAX.to_be_bytes());
+        fs::write(root.join(".git/index"), crafted).expect("crafted index");
         assert_eq!(tracked(root), None);
     }
 

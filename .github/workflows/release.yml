@@ -47,7 +47,7 @@ jobs:
         run: |
           name="wherein-${GITHUB_REF_NAME}-${{ matrix.target }}"
           mkdir -p "dist/${name}"
-          cp "target/${{ matrix.target }}/release/wherein" LICENSE README.md "dist/${name}/"
+          cp "target/${{ matrix.target }}/release/wherein" LICENSE NOTICE README.md "dist/${name}/"
           tar -czf "dist/${name}.tar.gz" -C dist "${name}"
           if command -v sha256sum >/dev/null 2>&1; then
             sha256sum "dist/${name}.tar.gz" > "dist/${name}.tar.gz.sha256"
@@ -61,7 +61,7 @@ jobs:
         run: |
           $name = "wherein-$($env:GITHUB_REF_NAME)-${{ matrix.target }}"
           New-Item -ItemType Directory -Force -Path "dist/$name" | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/wherein.exe", "LICENSE", "README.md" "dist/$name/"
+          Copy-Item "target/${{ matrix.target }}/release/wherein.exe", "LICENSE", "NOTICE", "README.md" "dist/$name/"
           Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
           $hash = (Get-FileHash "dist/$name.zip" -Algorithm SHA256).Hash.ToLower()
           "$hash  $name.zip" | Out-File -Encoding ascii "dist/$name.zip.sha256"

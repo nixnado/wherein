@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 
 //! The text a model gets: a map of the project, the likely places to start and, for a model that
 //! cannot read files, the parts of the best files that match the question.
@@ -6,13 +6,12 @@
 use std::{collections::HashSet, path::Path};
 
 use crate::{
-    Attached, Budget, Seed, Selection, Shown,
+    Attached, Budget, Config, Seed, Selection, Shown,
     definitions::{Definition, definitions},
     excerpt,
     index::Source,
     rank,
     read::reread,
-    redact,
 };
 
 /// Definitions shown for one file of an outline, at most.
@@ -24,13 +23,14 @@ const PREAMBLE: &str = "This was attached from the project folder, read from dis
 const REPLY_NOTE: &str = "Only the files marked FILE below were read, some of them only in part, with the lines left out marked. If the answer depends on another file or on lines that are not shown, name them and say you could not see them instead of guessing what they hold.\n\n";
 
 /// The text for `sources` of the project at `root`, within `budget`, prioritizing files inside
-/// `focus` and files linked to them.
-pub(crate) fn build_with_focus(
+/// `focus` and files linked to them, applying `config` redaction rules.
+pub(crate) fn build_with_config(
     root: &Path,
     asked: &rank::Query,
     sources: &[Source],
     focus: &[String],
     budget: Budget,
+    config: &Config,
 ) -> Selection {
     if sources.is_empty() {
         return Selection::default();
@@ -56,9 +56,14 @@ pub(crate) fn build_with_focus(
     } else {
         ((0..sources.len()).collect(), 0)
     };
-    text.push_str(&map_text(sources, &listing, outlined, budget.map, |path| {
-        reread(root, path).map_or_else(Vec::new, |(text, _)| definitions(path, &text))
-    }));
+    text.push_str(&map_text(
+        sources,
+        &listing,
+        outlined,
+        budget.map,
+        config,
+        |path| reread(root, path).map_or_else(Vec::new, |(text, _)| definitions(path, &text)),
+    ));
     let mut seeds = Vec::new();
     if by_relevance {
         seeds = order
@@ -66,7 +71,10 @@ pub(crate) fn build_with_focus(
             .filter_map(|&index| {
                 Some(Seed {
                     path: sources[index].path.clone(),
-                    reason: ranking.reason[index].as_ref()?.describe(),
+                    reason: clean_inline_with(
+                        &ranking.reason[index].as_ref()?.describe_with(config),
+                        config,
+                    ),
                 })
             })
             .take(MAX_SEEDS)
@@ -104,11 +112,14 @@ pub(crate) fn build_with_focus(
             continue;
         };
         let found = definitions(&source.path, &content);
-        let content = clean(&content);
+        let content = clean_with(&content, config);
         let truncated = read < source.size;
         let (shown_text, shown) = excerpt::excerpt(&content, &found, &terms, room, truncated);
+        let fence = fence_for(&shown_text);
+        let open: String = std::iter::repeat_n('<', fence).collect();
+        let close: String = std::iter::repeat_n('>', fence).collect();
         let block = format!(
-            "\n<<<FILE {}{}>>>\n{shown_text}{}<<<END FILE>>>\n",
+            "\n{open}FILE {}{}{close}\n{shown_text}{}{open}END FILE{close}\n",
             source.path,
             match shown {
                 Shown::Whole => "",
@@ -153,6 +164,7 @@ fn map_text(
     order: &[usize],
     outlined: usize,
     budget: usize,
+    config: &Config,
     outline: impl Fn(&str) -> Vec<Definition>,
 ) -> String {
     let mut text = format!(
@@ -186,7 +198,8 @@ fn map_text(
         }
         let mut block = format!("{}\n", source.path);
         for definition in definitions.iter().take(MAX_OUTLINE) {
-            block.push_str(&format!("  {}: {}\n", definition.line, definition.label));
+            let label = clean_inline_with(&definition.label, config);
+            block.push_str(&format!("  {}: {label}\n", definition.line));
         }
         let title = if heading { "" } else { "\nOutlines:\n" };
         if text.len() + title.len() + block.len() > budget {
@@ -199,26 +212,140 @@ fn map_text(
     text
 }
 
-fn clean(text: &str) -> std::borrow::Cow<'_, str> {
-    let redacted = redact::secrets(text);
-    let has_control = redacted.bytes().any(|byte| {
-        (byte < 0x20 && !matches!(byte, b'\n' | b'\t')) || byte == 0x7f || byte >= 0x80
+/// Picks a deterministic bracket fence width (`>= 3`) strictly wider than any `<+FILE ` or
+/// `<+END FILE` sequence inside `text`, so untrusted file contents can never forge a closing
+/// `<<<END FILE>>>` boundary while normal code keeps `<<<` and stays unaltered.
+fn fence_for(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut width = 3usize;
+    let mut at = 0;
+    while at < bytes.len() {
+        let Some(rel) = memchr::memchr(b'<', &bytes[at..]) else {
+            break;
+        };
+        let start = at + rel;
+        let mut end = start + 1;
+        while end < bytes.len() && bytes[end] == b'<' {
+            end += 1;
+        }
+        let run = end - start;
+        if run >= width {
+            let rest = &bytes[end..];
+            let looks_like_tag = rest
+                .get(..8)
+                .is_some_and(|head| head.eq_ignore_ascii_case(b"end file"))
+                || rest
+                    .get(..5)
+                    .is_some_and(|head| head.eq_ignore_ascii_case(b"file "));
+            if looks_like_tag {
+                width = run + 1;
+            }
+        }
+        at = end;
+    }
+    width
+}
+
+/// Whether `character` is a control, invisible smuggling (Unicode Tags `U+E0000..=U+E007F`),
+/// zero-width invisible, or bidirectional override (Trojan Source) character.
+#[inline]
+fn is_stripped_char(character: char, keep_whitespace: bool) -> bool {
+    if keep_whitespace && matches!(character, '\n' | '\t') {
+        return false;
+    }
+    character.is_control()
+        || matches!(
+            character,
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{200B}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+                | '\u{E0000}'..='\u{E007F}'
+        )
+}
+
+/// Strips ANSI escape sequences (CSI/OSC), control characters, Unicode Tag smuggling, and Bidi
+/// override controls before secret redaction so hidden payloads cannot pollute output or break
+/// word boundaries around secrets.
+fn strip_controls(text: &str, keep_whitespace: bool) -> std::borrow::Cow<'_, str> {
+    let needs_strip = text.bytes().any(|byte| {
+        if keep_whitespace && matches!(byte, b'\n' | b'\t') {
+            return false;
+        }
+        byte < 0x20 || byte == 0x7f || byte >= 0x80
     });
-    if !has_control {
-        return redacted;
+    if !needs_strip {
+        return std::borrow::Cow::Borrowed(text);
     }
-    if redacted
+    if !text
         .chars()
-        .all(|character| !character.is_control() || matches!(character, '\n' | '\t'))
+        .any(|character| is_stripped_char(character, keep_whitespace))
     {
-        return redacted;
+        return std::borrow::Cow::Borrowed(text);
     }
-    std::borrow::Cow::Owned(
-        redacted
-            .chars()
-            .filter(|character| !character.is_control() || matches!(character, '\n' | '\t'))
-            .collect(),
-    )
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == 0x1b {
+            at += 1;
+            if bytes.get(at) == Some(&b'[') {
+                // CSI sequence: ESC [ params intermediates final_byte
+                at += 1;
+                while at < bytes.len() && matches!(bytes[at], 0x20..=0x3f) {
+                    at += 1;
+                }
+                if at < bytes.len() && matches!(bytes[at], 0x40..=0x7e) {
+                    at += 1;
+                }
+            } else if bytes.get(at) == Some(&b']') {
+                // OSC sequence: ESC ] ... (BEL | ST)
+                at += 1;
+                while at < bytes.len() {
+                    if bytes[at] == 0x07 {
+                        at += 1;
+                        break;
+                    }
+                    if bytes[at] == 0x1b && bytes.get(at + 1) == Some(&b'\\') {
+                        at += 2;
+                        break;
+                    }
+                    at += 1;
+                }
+            }
+            continue;
+        }
+        let rest = &text[at..];
+        let Some(character) = rest.chars().next() else {
+            break;
+        };
+        if !is_stripped_char(character, keep_whitespace) {
+            out.push(character);
+        }
+        at += character.len_utf8();
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// Strips ANSI escapes and all control characters, then redacts credential-shaped values using
+/// `config` for single-line outline labels and seed reasons.
+pub(crate) fn clean_inline_with(text: &str, config: &Config) -> String {
+    let stripped = strip_controls(text, false);
+    config.redact(&stripped).into_owned()
+}
+
+fn clean_with<'a>(text: &'a str, config: &Config) -> std::borrow::Cow<'a, str> {
+    match strip_controls(text, true) {
+        std::borrow::Cow::Borrowed(clean_text) => config.redact(clean_text),
+        std::borrow::Cow::Owned(clean_text) => {
+            std::borrow::Cow::Owned(config.redact(&clean_text).into_owned())
+        }
+    }
 }
 
 /// The start of `text` within `limit` bytes, ended at a line, and whether anything was left out.

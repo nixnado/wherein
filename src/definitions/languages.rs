@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 
 //! Line scanners for additional programming, schema, query and infrastructure languages.
 //!

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 
 //! A stat-validated in-memory session index for multi-turn agent harnesses.
 //!
@@ -17,9 +17,9 @@ use std::{
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
-    Budget, Error, Files, Ranked, Selection, context,
+    Budget, Config, Error, Files, Ranked, Selection, context,
     definitions::each_definition_bytes,
-    files::{MAX_LISTED, project_files},
+    files::{MAX_LISTED, project_files_with_config},
     git::{self, Listing},
     index::{Source, extensions, share},
     rank::{self, CacheScratch, CachedScan},
@@ -67,6 +67,7 @@ impl PackedNames {
 struct CachedIndex {
     defines: Arc<[u64]>,
     names: PackedNames,
+    def_bloom: [u64; 4],
     scan: CachedScan,
 }
 
@@ -115,12 +116,22 @@ impl CachedFile {
                 scan: None,
             }),
             CachedKind::Indexed(indexed) => {
-                indexed.names.fill(name_buf);
+                let may_hit_def = (indexed.def_bloom[0] & query.prefix_bloom[0])
+                    | (indexed.def_bloom[1] & query.prefix_bloom[1])
+                    | (indexed.def_bloom[2] & query.prefix_bloom[2])
+                    | (indexed.def_bloom[3] & query.prefix_bloom[3])
+                    != 0;
+                let hits = if may_hit_def {
+                    indexed.names.fill(name_buf);
+                    rank::hits(path, name_buf, query, scratch)
+                } else {
+                    rank::hits(path, &[], query, scratch)
+                };
                 Some(Source {
                     path: path.to_owned(),
                     size: self.stamp.size,
                     defines: Arc::clone(&indexed.defines),
-                    hits: rank::hits(path, name_buf, query, scratch),
+                    hits,
                     scan: Some(indexed.scan.to_scan(query)),
                 })
             }
@@ -137,6 +148,7 @@ impl CachedFile {
 /// [`crate::gather`] and [`crate::rank`].
 pub struct Workspace {
     root: PathBuf,
+    config: Config,
     entries: FxHashMap<String, CachedFile>,
 }
 
@@ -145,23 +157,36 @@ impl fmt::Debug for Workspace {
         formatter
             .debug_struct("Workspace")
             .field("root", &self.root)
+            .field("config", &self.config)
             .field("cached_files", &self.entries.len())
             .finish()
     }
 }
 
 impl Workspace {
-    /// Opens the project folder at `root` for repeated queries. Fails with [`Error::Root`] if
-    /// `root` does not exist or cannot be opened.
+    /// Opens the project folder at `root` for repeated queries using default configuration. Fails
+    /// with [`Error::Root`] if `root` does not exist or cannot be opened.
     pub fn open(root: &Path) -> Result<Self, Error> {
+        Self::open_with_config(root, Config::default())
+    }
+
+    /// Opens the project folder at `root` for repeated queries with explicit user configuration.
+    /// Fails with [`Error::Root`] if `root` does not exist or cannot be opened.
+    pub fn open_with_config(root: &Path, config: Config) -> Result<Self, Error> {
         let root = fs::canonicalize(root).map_err(|_| Error::Root)?;
         if !root.is_dir() {
             return Err(Error::Root);
         }
         Ok(Self {
             root,
+            config,
             entries: FxHashMap::default(),
         })
+    }
+
+    /// The explicit configuration bound to this workspace.
+    pub fn config(&self) -> &Config {
+        &self.config
     }
 
     /// The canonical path of the project folder.
@@ -200,8 +225,13 @@ impl Workspace {
         budget: Budget,
     ) -> Result<Selection, Error> {
         let (query, sources) = self.load(files, question)?;
-        Ok(context::build_with_focus(
-            &self.root, &query, &sources, focus, budget,
+        Ok(context::build_with_config(
+            &self.root,
+            &query,
+            &sources,
+            focus,
+            budget,
+            &self.config,
         ))
     }
 
@@ -227,7 +257,9 @@ impl Workspace {
             .map(|index| Ranked {
                 path: sources[index].path.clone(),
                 score: ranking.rank[index],
-                reason: ranking.reason[index].as_ref().map(rank::Reason::describe),
+                reason: ranking.reason[index]
+                    .as_ref()
+                    .map(|why| why.describe_with(&self.config)),
             })
             .collect())
     }
@@ -235,26 +267,27 @@ impl Workspace {
     fn load(&mut self, files: Files, question: &str) -> Result<(rank::Query, Vec<Source>), Error> {
         let mut listing = match files {
             Files::Listed(paths) => {
-                let listed = project_files(paths);
+                let listed = project_files_with_config(paths, &self.config);
                 return Ok(self.load_listed(&listed, question, false));
             }
             Files::Git => match Listing::start_canonical(&self.root)? {
                 Some(listing) => listing,
                 None => {
-                    let listed = project_files(git::every_file(&self.root)?);
+                    let listed =
+                        project_files_with_config(git::every_file(&self.root)?, &self.config);
                     return Ok(self.load_listed(&listed, question, true));
                 }
             },
         };
-        let tracked = project_files(std::mem::take(&mut listing.tracked));
+        let tracked = project_files_with_config(std::mem::take(&mut listing.tracked), &self.config);
         if tracked.is_empty() {
-            let untracked = project_files(listing.untracked()?);
+            let untracked = project_files_with_config(listing.untracked()?, &self.config);
             return Ok(self.load_listed(&untracked, question, true));
         }
         let query = rank::Query::new(question, &extensions(&tracked));
         let limit = share(tracked.len());
         let (mut sources, updates, removed) = self.index_paths(&tracked, &query, limit);
-        let untracked = project_files(listing.untracked()?);
+        let untracked = project_files_with_config(listing.untracked()?, &self.config);
         let unchanged_set =
             updates.is_empty() && removed.is_empty() && self.entries.len() == tracked.len();
         self.apply_updates(updates, removed);
@@ -337,7 +370,7 @@ impl Workspace {
         enum Outcome {
             Skipped { remove_cached: bool },
             Hit(Option<Source>),
-            Miss(Option<Source>, CachedFile),
+            Miss(Option<Source>, Box<CachedFile>),
         }
 
         let Some(root_dir) = RootDir::open(&self.root) else {
@@ -385,7 +418,7 @@ impl Workspace {
                 };
                 let mut miss_names = Vec::new();
                 let source = cached.materialize(path, query, &mut scratch.rank, &mut miss_names);
-                Outcome::Miss(source, cached)
+                Outcome::Miss(source, Box::new(cached))
             },
         );
 
@@ -408,7 +441,7 @@ impl Workspace {
                     if let Some(source) = source {
                         sources.push(source);
                     }
-                    updates.push((path.clone(), entry));
+                    updates.push((path.clone(), *entry));
                 }
             }
         }
@@ -440,6 +473,7 @@ fn build_cached_file(
             let mut names: Vec<&[u8]> = Vec::new();
             each_definition_bytes(path, bytes, |_, name| names.push(name));
             let defines = rank::defines(&names, &mut scratch.rank);
+            let def_bloom = rank::definition_bloom(&names);
             let packed = PackedNames::from_slices(&names);
             let scan = rank::scan_for_cache(bytes, scratch);
             Some(CachedFile {
@@ -448,6 +482,7 @@ fn build_cached_file(
                 kind: CachedKind::Indexed(CachedIndex {
                     defines,
                     names: packed,
+                    def_bloom,
                     scan,
                 }),
             })

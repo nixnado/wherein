@@ -15,7 +15,8 @@ blindly.
 
 It is packaged as both a standalone CLI (`wherein`) and a Rust library with no `unsafe` code, so
 it drops into an agent harness, an editor workflow or a shell pipeline. It is developed and tested
-on macOS; it builds for Linux and Windows, but has not been tested there yet.
+on macOS and Linux (verified on Linux aarch64 via Podman); it builds for Windows, though it has
+not been tested on Windows hardware yet.
 
 ## Safety and honesty first
 
@@ -27,14 +28,15 @@ on macOS; it builds for Linux and Windows, but has not been tested there yet.
 - **Confined file reading**: Only regular files inside the project root are opened: never symlinks
   or junctions, never devices or pipes, and never through a directory swapped for a link leading
   outside the project.
-- **Output redaction**: Values shaped like tokens, private keys, authorization headers, URL
-  passwords, or sensitive key assignments are replaced with `[redacted]` in everything shown.
+- **Output redaction and prompt hygiene**: 23 redaction rules (PEM private keys, AWS/GitHub/GitLab/OpenAI/Anthropic/Slack/Google/npm/Stripe/PyPI/Hugging Face/SendGrid/Vault/DigitalOcean/Shopify/Postman tokens, JWTs, Slack and Discord webhooks, authorization headers, URL passwords, and sensitive key assignments) replace matches with `[redacted]` across attached excerpts, outlines, and reasons, gated by a single-pass Teddy SIMD `aho-corasick` prefilter so clean files pay no regex compilation cost. ANSI escape codes, control characters, invisible Unicode Tag smuggling (`U+E0000..=U+E007F`), zero-width invisibles, and bidirectional overrides are stripped before redaction, and file boundary fences (`<<<FILE ...>>>`) automatically widen whenever a file contains matching delimiter text so file contents cannot close their own block.
 - **Explainable and grounded**: Every suggested file carries the reason it was selected
   (e.g. `defines round_refund_cents`, `its path matches "refund"`, `mentions "backoff"`). Partial
   files mark omitted spans with their exact line numbers (`[... lines 7-140 not shown ...]`) so a
-  model can still cite real lines.
-- **Local only**: `wherein` makes no network requests and sends nothing anywhere. You decide what
-  to do with the output.
+  model can still cite real lines. Default (`ASK`) mode also keeps the project map and attached
+  files in stable path order so LLM prompt-prefix caches hit across turns.
+- **Always fresh, local only**: `wherein` keeps no index on disk, makes no network requests, and
+  reads live saved files on every run (including uncommitted edits and unignored untracked files).
+  You decide what to do with the output.
 
 ## Install and CLI usage
 
@@ -44,6 +46,14 @@ cargo install wherein
 
 ```bash
 wherein where are refunds rounded
+```
+
+Complex multi-line prompts, compiler errors, stack traces, or pasted source code can be passed as
+arguments or piped on `stdin` (up to 64 KiB):
+
+```bash
+pbpaste | wherein --agent
+cargo test 2>&1 | wherein --list 5
 ```
 
 The context text goes to `stdout` and a concise summary goes to `stderr` (when attached to a
@@ -58,6 +68,10 @@ Options:
 - `-C, --root <dir>`: Project directory (default: current directory). Must be inside a Git
   repository; tracked files are read directly from `.git/index` while Git discovers unignored
   untracked files in parallel.
+- `--config <file>`: Explicit TOML config file for extra path exclusions (`ignore_paths`,
+  `ignore_regex`) and custom redaction rules (`redact_literals`, `redact_regex`, `allow_redact`).
+  Never auto-loaded from inside the target repository. See [docs/USAGE.md](docs/USAGE.md) for
+  examples and security rules.
 - `--agent`: Map and up to five likely places to start (with reasons), with no file contents, for
   agents that read files themselves.
 - `--list [<n>]`: Print the top `n` files (default 10) with their scores and reasons.
@@ -154,35 +168,50 @@ exit codes, custom budgets, `focus` paths, `Workspace` sessions, and feature fla
 
 ## Performance
 
+All numbers below are measured using the **default configuration** (no `--config` file; built-in
+filters and 23 redaction rules). Passing an explicit `--config` file adds sub-millisecond startup
+overhead for parsing and compiling user patterns (plus any regex matching cost on your custom
+rules).
+
 Measured on an Apple M1 Pro (8 cores) with the files in the file system cache. Each time is the
 whole command, process start included, best of 15 runs, for the question "where are refunds rounded
-and how does the retry backoff work". ripgrep is shown for scale: it only searches the same files
-for four words (`rg -i -c 'refund|retry|backoff|round'`), while `wherein` also lists the files with
-Git, finds definitions, links files, ranks them and builds the text.
+and how does the retry backoff work". Peak memory is maximum resident set size (`/usr/bin/time -l`).
+ripgrep is shown for scale: it only searches the same files for four words
+(`rg -i -c 'refund|retry|backoff|round'`), while `wherein` also lists the files with Git, finds
+definitions, links files, ranks them, redacts secrets, and builds the text.
 
 | Project | Files | Text read | `wherein` | Peak memory | ripgrep |
 |---|---:|---:|---:|---:|---:|
-| A real Rust and TypeScript project | 469 | 4 MB | 16 ms | 9 MB | |
-| The same project copied 12 times | 5,628 | 32 MB | 83 ms | 17 MB | 80 ms |
-| Synthetic, about 10 KB of code a file | 5,000 | 51 MB | 105 ms | 47 MB | 106 ms |
-| Synthetic, about 22 KB of dense code a file | 2,000 | 45 MB | 67 ms | 35 MB | 50 ms |
+| A real Rust and TypeScript project | 460 | 13.3 MB | 18.6 ms | 8.7 MB | 13.0 ms |
+| Synthetic, about 10 KB of code a file | 5,000 | 46.9 MB | 55.1 ms | 9.6 MB | 47.5 ms |
+| Synthetic, about 22 KB of dense code a file | 2,000 | 39.6 MB | 36.9 ms | 9.7 MB | 29.3 ms |
 
 On a large project most of the time goes to opening files. On this Mac, opening files stops getting
 faster beyond a few threads, at about 10 microseconds a file. File contents are not
 kept, so memory grows with the number of distinct names in the project rather than with its size.
 
 For repeated queries in a single process using `wherein::Workspace`, unchanged files are checked
-with `stat` instead of re-opened: on the synthetic 5,000-file repository, a follow-up query drops
-from ~53 ms cold to ~15 ms with `Files::Git` and ~8.6 ms with `Files::Listed`, while producing the
-same output as a cold run.
+with `stat` instead of re-opened, and per-file 256-bit bloom filters skip non-matching term and
+definition lookups. On the Apple M1 Pro, follow-up queries drop from ~54 ms cold to ~13.0 ms with
+`Files::Git` (~8.1 ms with `Files::Listed`) on the 5,000-file synthetic repo, and from ~36 ms cold
+to ~11.4 ms with `Files::Git` (~5.6 ms with `Files::Listed`) on the 2,000-file dense repo, while
+producing the exact same output as a cold run.
+
+On Linux (aarch64 in Podman, `rustc 1.98.1`), where file opens scale more cheaply across cores,
+the full cold CLI finishes the 5,000-file repo in ~28.6 ms (~28.5 ms with `--agent`) and the
+2,000-file dense repo in ~27.3 ms, while a small 24-file repo completes in ~2.4 ms with `--agent`
+(~5.3 ms in default ASK mode).
 
 ## How it compares
 
 | Approach | Examples | Strength | Where `wherein` differs |
 |---|---|---|---|
-| Repo packers | `repomix`, `gitingest` | Pack whole repos into one prompt | Ranks and budgets per question, never dumps unrelated code, redacts secrets, marks omitted line spans |
-| Tree-sitter repo maps | `probe`, Aider ports | AST-accurate symbol graphs | Pure safe Rust (`#![forbid(unsafe_code)]`), zero C grammars or persistent index, ~10 MB RSS, built-in symlink/credential/redaction boundary |
+| Repo packers | `repomix`, `gitingest`, `files-to-prompt` | Pack whole repos into one prompt | Ranks and budgets per question, never dumps unrelated code, redacts secrets, marks omitted line spans |
+| Tree-sitter repo maps / search | `probe`, Aider ports | AST-accurate symbol graphs and code blocks | Pure safe Rust (`#![forbid(unsafe_code)]`), ~1.8 MB binary, zero C grammars or persistent index, built-in symlink/credential/redaction boundary |
+| Vector / semantic indexers | Embedding DBs, RAG tools | Match concepts without shared words | Zero disk index, no model downloads or background daemon, instant freshness on uncommitted edits in tens of milliseconds |
 | Raw text search | `ripgrep` | Fastest exact regex search | Combines path, definition, BM25, and symbol-link ranking into prompt-ready budgeted context with stated reasons |
+
+For measured side-by-side outputs, latency, token counts, and untrusted-repo safety tests against `probe`, `ripgrep`, `repomix`, `gitingest`, and `files-to-prompt`, see [docs/COMPARISON.md](docs/COMPARISON.md).
 
 ## Limits
 
@@ -190,6 +219,21 @@ same output as a cold run.
   be missed. Ranking is lexical (identifiers and words), not semantic embeddings.
 - Up to 5,000 files are considered per run, files larger than 256 KiB or containing NUL bytes are
   listed but not read, and at most 128 MiB is read in total.
+
+## Development
+
+Common development tasks are wrapped in [Makefile](Makefile) (run `make` or `make help` to list
+them):
+
+```bash
+make check          # Mega wrapper: lint, test, security, doc, and package checks
+make test           # Unit, integration, and doc tests (all-features and library-only)
+make lint           # Clippy (-D warnings) across all features and library-only mode
+make security       # SPDX check, unsafe-forbid check, security tests, and cargo audit
+make doc            # Build Rustdoc with warnings as errors
+make package        # Verify crate file list and crates.io publish dry-run
+make run Q="how does secret redaction work" ARGS="--list 5"
+```
 
 ## Disclaimer
 
@@ -203,4 +247,5 @@ it to a language model, agent, or third-party service.
 
 ## License
 
-Licensed under the [MIT License](LICENSE).
+Licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE) for attribution
+details.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 
 //! Reading a project's files safely and quickly: only regular files inside the project, without
 //! following links or waiting on pipes, on several threads.
@@ -548,12 +548,13 @@ pub(crate) fn regular_file(root: &Path, path: &str) -> Option<(PathBuf, u64)> {
     is_plain_file(&metadata).then_some((full, metadata.len()))
 }
 
-/// `work` done for every item (with its index), on up to [`MAX_THREADS`] threads, with the
-/// results in the order of `items`. Each thread keeps its own `state`, such as buffers it reuses.
-pub(crate) fn parallel_indexed<T: Sync, S, R: Send>(
+/// `work` done for every item (with its index), keeping `Some` results in the order of `items`,
+/// on up to [`MAX_THREADS`] threads with guided self-scheduling. Merging chunk slices directly
+/// avoids intermediate `Vec<Option<R>>` copies.
+pub(crate) fn parallel_filter_map_indexed<T: Sync, S, R: Send>(
     items: &[T],
     state: impl Fn() -> S + Sync,
-    work: impl Fn(&mut S, usize, &T) -> R + Sync,
+    work: impl Fn(&mut S, usize, &T) -> Option<R> + Sync,
 ) -> Vec<R> {
     let threads = thread::available_parallelism()
         .map_or(1, NonZeroUsize::get)
@@ -564,47 +565,76 @@ pub(crate) fn parallel_indexed<T: Sync, S, R: Send>(
         return items
             .iter()
             .enumerate()
-            .map(|(index, item)| work(&mut state, index, item))
+            .filter_map(|(index, item)| work(&mut state, index, item))
             .collect();
     }
-    let batch = (items.len() / (threads * 4)).clamp(1, BATCH);
+    let total = items.len();
     let next = AtomicUsize::new(0);
     let worker = || {
         let mut state = state();
-        let mut done = Vec::new();
+        let mut chunks: Vec<(usize, Vec<R>)> = Vec::new();
         loop {
-            let start = next.fetch_add(batch, Ordering::Relaxed);
-            if start >= items.len() {
-                break done;
+            let mut cur = next.load(Ordering::Relaxed);
+            let (start, end) = loop {
+                if cur >= total {
+                    return chunks;
+                }
+                let remaining = total - cur;
+                // Guided self-scheduling: large chunks early preserve directory-cursor locality
+                // and low atomic contention; small chunks at the tail prevent slow cores or
+                // large files from stalling the remaining threads.
+                let chunk = (remaining / (threads * 4)).clamp(4, BATCH).min(remaining);
+                let target = cur + chunk;
+                match next.compare_exchange_weak(cur, target, Ordering::Relaxed, Ordering::Relaxed)
+                {
+                    Ok(_) => break (cur, target),
+                    Err(actual) => cur = actual,
+                }
+            };
+            let mut chunk_out = Vec::with_capacity(end - start);
+            for (offset, item) in items[start..end].iter().enumerate() {
+                if let Some(value) = work(&mut state, start + offset, item) {
+                    chunk_out.push(value);
+                }
             }
-            for (index, item) in items.iter().enumerate().skip(start).take(batch) {
-                done.push((index, work(&mut state, index, item)));
+            if !chunk_out.is_empty() {
+                chunks.push((start, chunk_out));
             }
         }
     };
-    let mut results: Vec<Option<R>> = items.iter().map(|_| None).collect();
+    let mut all_chunks: Vec<(usize, Vec<R>)> = Vec::new();
     thread::scope(|scope| {
         // The calling thread works too, so everything is done even if no helper could start.
         let helpers: Vec<_> = (1..threads)
             .filter_map(|_| thread::Builder::new().spawn_scoped(scope, worker).ok())
             .collect();
-        let mine = worker();
+        all_chunks.extend(worker());
         for helper in helpers {
             let done = helper
                 .join()
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-            for (index, result) in done {
-                results[index] = Some(result);
-            }
-        }
-        for (index, result) in mine {
-            results[index] = Some(result);
+            all_chunks.extend(done);
         }
     });
-    results
-        .into_iter()
-        .map(|result| result.expect("every item is taken by one thread"))
-        .collect()
+    all_chunks.sort_unstable_by_key(|(start, _)| *start);
+    let total_out: usize = all_chunks.iter().map(|(_, chunk)| chunk.len()).sum();
+    let mut out = Vec::with_capacity(total_out);
+    for (_, mut chunk) in all_chunks {
+        out.append(&mut chunk);
+    }
+    out
+}
+
+/// `work` done for every item (with its index), on up to [`MAX_THREADS`] threads, with the
+/// results in the order of `items`. Each thread keeps its own `state`, such as buffers it reuses.
+pub(crate) fn parallel_indexed<T: Sync, S, R: Send>(
+    items: &[T],
+    state: impl Fn() -> S + Sync,
+    work: impl Fn(&mut S, usize, &T) -> R + Sync,
+) -> Vec<R> {
+    parallel_filter_map_indexed(items, state, |state, index, item| {
+        Some(work(state, index, item))
+    })
 }
 
 /// `work` done for every item, on up to [`MAX_THREADS`] threads, with the results in the order of

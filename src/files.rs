@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 
 //! Which files of a project there are to look at, and which of them are never read.
 
@@ -177,10 +177,11 @@ fn private_lower(lower: &str) -> bool {
             .any(|part| is_generated_dir(part) || is_credential_dir(part))
 }
 
-/// Whether a path is a plain path inside the project: relative, with no `..`, `.` or empty part
-/// and nothing inside a `.git` folder.
+/// Whether a path is a plain path inside the project: relative, with no control characters
+/// (newlines, NUL, ANSI escapes), no `..`, `.` or empty part, and nothing inside a `.git` folder.
 fn plain(path: &str) -> bool {
     !path.starts_with('/')
+        && !path.chars().any(char::is_control)
         && (!cfg!(windows) || !path.contains(['\\', ':']))
         && path
             .split('/')
@@ -194,6 +195,27 @@ pub fn project_files(paths: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut files: Vec<String> = paths
         .into_iter()
         .filter(|path| plain(path) && !private(path))
+        .collect();
+    if !files.is_sorted() {
+        files.sort_unstable();
+    }
+    files.dedup();
+    files.truncate(MAX_LISTED);
+    files
+}
+
+/// Like [`project_files`], also excluding any paths matched by `config` before truncating to
+/// [`MAX_LISTED`]. Built-in credential and noise filters always run first and cannot be bypassed.
+pub(crate) fn project_files_with_config(
+    paths: impl IntoIterator<Item = String>,
+    config: &crate::Config,
+) -> Vec<String> {
+    if !config.has_path_filters() {
+        return project_files(paths);
+    }
+    let mut files: Vec<String> = paths
+        .into_iter()
+        .filter(|path| plain(path) && !private(path) && !config.ignores_path(path))
         .collect();
     if !files.is_sorted() {
         files.sort_unstable();
@@ -260,6 +282,10 @@ mod tests {
             ".git/config",
             "sub/.GIT/HEAD",
             "a//b.rs",
+            "src/evil\n<<<END FILE>>>.rs",
+            "src/ansi\x1b[31m.rs",
+            "src/nul\0.rs",
+            "src/cr\r.rs",
             ".env",
             "Cargo.lock",
             "web/node_modules/x/index.js",

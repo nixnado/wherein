@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 
 //! Which lines of a file define something, found with one line scanner per language rather than a
 //! parser: approximate, the same for every language and fast.
@@ -100,7 +100,9 @@ fn skip_ws(line: &[u8], mut at: usize) -> usize {
     while at < line.len() && (line[at] == b' ' || line[at] == b'\t') {
         at += 1;
     }
-    if at < line.len() && (line[at] >= 0x80 || matches!(line[at], b'\r' | 0x0b | 0x0c)) {
+    // Control bytes (`< 0x20`, including `\r`, `\x0b`, `\x0c`) and non-ASCII (`>= 0x80`) map to
+    // `>= 0x60` after subtracting `0x20`, handling ordinary printable ASCII in one branch.
+    if at < line.len() && line[at].wrapping_sub(0x20) >= 0x60 {
         skip_ws_rare(line, at)
     } else {
         at

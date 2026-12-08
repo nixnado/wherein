@@ -28,15 +28,20 @@ cargo install --git ssh://git@github.com/nixnado/wherein.git
 ### Basic syntax
 
 ```text
-wherein [options] <question>...
+wherein [options] [<question>... | -]
 ```
 
 Run it inside any Git repository (or pass `-C <dir>` to point at one). You do not need to quote the question unless it contains shell metacharacters or starts with a hyphen (use `--` to stop option parsing).
+
+For complex multi-line prompts, stack traces, compiler errors, or pasted source code, pipe the text on `stdin` (bounded to `64 KiB`) with no positional arguments or with `-`. When a long or code-heavy prompt exceeds 32 unique terms, `wherein` preserves both the opening and closing sections (up to 16 KiB) and prioritizes domain-specific and compound identifiers over cross-language syntax boilerplate.
 
 ```bash
 wherein where are refunds rounded
 wherein -C /path/to/repo how does the retry backoff work
 wherein -- -v flag handling in argument parser
+pbpaste | wherein --agent
+cargo test 2>&1 | wherein --list 5
+wherein --agent - < bug_report.txt
 ```
 
 ### Command options
@@ -44,6 +49,7 @@ wherein -- -v flag handling in argument parser
 | Option | Description |
 |---|---|
 | `-C, --root <dir>` | Path to the Git repository (defaults to the current directory `.`). |
+| `--config <file>` | Explicit TOML config file for extra path exclusions and custom redaction rules (never auto-loaded from inside the target repository). |
 | `--agent` | Agent mode: outputs the relevance-ordered map, file outlines with line numbers, and up to 5 likely places to start with reasons. Attaches **no** file bodies (for agents that read files themselves). |
 | `--list [<n>]` | Print the top `n` matching files (default `10`) with their scores and reasons instead of building prompt text. |
 | `--json` | Emit pretty-printed JSON instead of plain text (works with default mode, `--agent`, and `--list`). |
@@ -154,6 +160,74 @@ def gather_context(repo_dir: str, question: str) -> dict:
     )
     return json.loads(proc.stdout)
 ```
+
+### Configuration file (`--config`)
+
+By default, `wherein` uses zero config files and runs with its built-in filters and 23 redaction rules. All published performance numbers are measured under this default configuration.
+
+When you want custom path exclusions or org-specific redaction rules, pass an explicit config file with `--config <file>`:
+
+```bash
+wherein --config ~/.config/wherein/work.toml "how does billing retry work"
+```
+
+#### Security guarantees for `--config`
+
+- **Never auto-loaded from the target repository:** `wherein` ignores any `.wherein.toml` or `wherein.toml` sitting inside the scanned repo so an untrusted repository or pull request can never disable redaction or hide files.
+- **Confined file open and size caps:** `--config` must point to a regular UTF-8 file no larger than `64 KiB` (symlinks, named pipes, and devices are refused). Each list is capped at 64 entries and each regex is bounded to `1 MiB` NFA/DFA during compilation.
+- **Additive security:** `ignore_paths` and `ignore_regex` can only exclude additional files; they can never un-exclude built-in credential files (`.env`, `.pem`, `credentials.json`, etc.). Unknown or duplicate keys fail fast with a line number.
+- **Exact-span `allow_redact`:** `allow_redact` accepts only exact literal strings (never regexes) and only skips redacting a match when the allowed literal completely encloses that match. Putting `"test"` in `allow_redact` will never exempt a real secret like `sk-test-0123456789abcdefghij`.
+
+#### Config keys and examples
+
+All five keys are optional arrays of strings. Use single-quoted strings (`'...'`) for regexes so backslashes do not need double escaping.
+
+**Example 1: Exclude generated code, protobuf stubs, and test snapshots in a monorepo**
+
+```toml
+# ~/.config/wherein/monorepo.toml
+ignore_paths = [
+    "generated/",
+    "vendor/legacy",
+    "fixtures/huge_payload.json",
+]
+ignore_regex = [
+    '.*_pb2\.py$',
+    '.*\.pb\.go$',
+    '(^|/)snapshots/',
+]
+```
+
+**Example 2: Redact company-internal tokens and delimited blocks (greedy vs. non-greedy)**
+
+- Use **greedy** quantifiers (`+`, `{16,}`) for single-token secrets so the entire secret is redacted rather than stopping early and leaving a suffix exposed.
+- Use **non-greedy** quantifiers (`*?`) for delimited multi-line spans so two blocks in one file do not swallow the legitimate code between them.
+
+```toml
+# ~/.config/wherein/company-secrets.toml
+redact_literals = [
+    "ACME_STATIC_TEST_CANARY",
+    "INTERNAL_SIGNING_SALT_V2",
+]
+redact_regex = [
+    # Greedy: replaces the entire token, no matter how long it is
+    '\bACME-[A-Z0-9]{16,}\b',
+    # Non-greedy: replaces each custom block without eating code between blocks
+    '(?s)-----BEGIN ACME CERT-----.*?-----END ACME CERT-----',
+]
+```
+
+**Example 3: Allowlist known harmless documentation phrases or public example keys**
+
+```toml
+# ~/.config/wherein/allowlist.toml
+allow_redact = [
+    "credential: key",
+    "AKIAIOSFODNN7EXAMPLE",
+]
+```
+
+In this example, `"credential: key"` in a doc comment and the public AWS example key `AKIAIOSFODNN7EXAMPLE` stay readable, while any real `API_KEY=...` or other `AKIA...` key in the same file is still redacted.
 
 ### Exit codes
 
@@ -326,7 +400,39 @@ let large_context = Budget {
 
 Note: When `attached == 0`, `gather` switches to agent layout (relevance-ordered map, file outlines, and `seeds`). When `attached > 0`, `gather` uses ask layout (alphabetical map and path-ordered attached files for prompt-prefix cache stability).
 
-### 6. Reusable safety and utility primitives
+### 6. Explicit configuration in Rust (`Config`, `gather_with_config`, `Workspace::open_with_config`)
+
+Load an explicit user-controlled config file (or parse TOML text in memory) and pass it to `gather_with_config`, `rank_with_config`, or `Workspace::open_with_config`:
+
+```rust
+use std::path::Path;
+use wherein::{Budget, Config, Files, Workspace};
+
+let config = Config::from_toml(
+    r#"
+    ignore_paths = ["generated/"]
+    ignore_regex = ['.*_pb2\.py$']
+    redact_literals = ["ACME_STATIC_CANARY"]
+    redact_regex = ['\bACME-[A-Z0-9]{16,}\b']
+    allow_redact = ["credential: key"]
+    "#,
+)?;
+
+let selection = wherein::gather_with_config(
+    Path::new("."),
+    Files::Git,
+    "billing retry",
+    &[],
+    Budget::ASK,
+    &config,
+)?;
+
+let mut ws = Workspace::open_with_config(Path::new("."), config)?;
+let turn1 = ws.gather(Files::Git, "billing retry", Budget::AGENT)?;
+# let _ = (selection, turn1);
+```
+
+### 7. Reusable safety and utility primitives
 
 Harnesses that also read or filter files on their own can call `wherein`'s exported helpers directly:
 
@@ -338,7 +444,7 @@ Harnesses that also read or filter files on their own can call `wherein`'s expor
 - `wherein::redact::secrets(text)` replaces credential-shaped values (private keys, cloud/git/API tokens, JWTs, Authorization headers, URL passwords, and sensitive key assignments) with `[redacted]`.
 - `wherein::redact::fixed_shapes()` returns the fixed-format credential regexes (without the broad key-assignment rule) for callers that want to flag high-confidence secrets.
 
-### 7. Error handling (`wherein::Error`)
+### 8. Error handling (`wherein::Error` and `wherein::ConfigError`)
 
 `wherein::Error` is `#[non_exhaustive]` with three variants:
 

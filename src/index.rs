@@ -1,16 +1,16 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 
 //! The index of a project for one question: what ranking needs of each file, never its text.
 
 use std::{collections::HashSet, path::Path, sync::Arc};
 
 use crate::{
-    Error, Files,
+    Config, Error, Files,
     definitions::each_definition_bytes,
-    files::{MAX_LISTED, project_files},
+    files::{MAX_LISTED, project_files_with_config},
     git::{self, Listing},
     rank,
-    read::{MAX_FILE_BYTES, ReadOutcome, RootDir, folder_of, parallel_indexed},
+    read::{MAX_FILE_BYTES, ReadOutcome, RootDir, folder_of, parallel_filter_map_indexed},
 };
 
 /// What every file gets of the total, at least, so a large project is indexed across all of its
@@ -34,38 +34,45 @@ pub(crate) struct Source {
     pub hits: rank::Hits,
 }
 
-/// Reads and indexes the `files` of the project at `root` against `question`, on several threads.
-/// `root` is canonical. A file that is not a regular file inside the project, or holds a NUL
-/// byte, is left out.
-pub(crate) fn load(
+/// Reads and indexes the `files` of the project at `root` against `question`, on several threads,
+/// applying any additive path exclusions in `config`. `root` is canonical. A file that is not a
+/// regular file inside the project, or holds a NUL byte, is left out.
+pub(crate) fn load_with_config(
     root: &Path,
     files: Files,
     question: &str,
+    config: &Config,
 ) -> Result<(rank::Query, Vec<Source>), Error> {
     let mut listing = match files {
-        Files::Listed(paths) => return Ok(load_listed(root, &project_files(paths), question)),
+        Files::Listed(paths) => {
+            return Ok(load_listed(
+                root,
+                &project_files_with_config(paths, config),
+                question,
+            ));
+        }
         Files::Git => match Listing::start_canonical(root)? {
             Some(listing) => listing,
             None => {
                 return Ok(load_listed(
                     root,
-                    &project_files(git::every_file(root)?),
+                    &project_files_with_config(git::every_file(root)?, config),
                     question,
                 ));
             }
         },
     };
-    let tracked = project_files(std::mem::take(&mut listing.tracked));
+    let tracked = project_files_with_config(std::mem::take(&mut listing.tracked), config);
     // With nothing tracked, every file is untracked: wait for Git, so the question's file types
     // are known.
     if tracked.is_empty() {
-        let untracked = project_files(listing.untracked()?);
+        let untracked = project_files_with_config(listing.untracked()?, config);
         return Ok(load_listed(root, &untracked, question));
     }
     let query = rank::Query::new(question, &extensions(&tracked));
     let share = share(tracked.len());
     let mut sources = index(root, &tracked, &query, share);
-    let untracked = project_files(listing.untracked()?);
+    let untracked = project_files_with_config(listing.untracked()?, config);
     if untracked.is_empty() {
         return Ok((query, sources));
     }
@@ -126,7 +133,7 @@ fn index(root: &Path, paths: &[String], query: &rank::Query, share: usize) -> Ve
     let Some(root_dir) = RootDir::open(root) else {
         return Vec::new();
     };
-    let indexed = parallel_indexed(
+    parallel_filter_map_indexed(
         paths,
         || (Vec::new(), rank::Scratch::default(), root_dir.cursor()),
         |(bytes, scratch, cursor), pos, path| {
@@ -151,6 +158,5 @@ fn index(root: &Path, paths: &[String], query: &rank::Query, share: usize) -> Ve
                 scan: read_ok.then(|| rank::scan(bytes, query, scratch)),
             })
         },
-    );
-    indexed.into_iter().flatten().collect()
+    )
 }

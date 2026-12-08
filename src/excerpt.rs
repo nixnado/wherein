@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 
 //! The parts of a file that matter to a question, when the whole file does not fit. A file is
 //! cut into blocks at the definitions the map found (or into windows around matching lines when

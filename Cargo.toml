@@ -4,10 +4,10 @@ version = "0.1.0"
 description = "Finds the files of a project that a question is about, fast and without an index, and builds safe, budgeted context for a language model"
 edition = "2024"
 rust-version = "1.98"
-license = "MIT"
+license = "Apache-2.0"
 repository = "https://github.com/nixnado/wherein"
 readme = "README.md"
-exclude = [".github/"]
+exclude = [".github/", "Makefile"]
 keywords = ["llm", "context", "code-search", "repository-map", "bm25"]
 categories = ["command-line-utilities", "development-tools", "text-processing"]
 
@@ -24,6 +24,7 @@ cli = ["serde", "dep:serde_json"]
 serde = ["dep:serde"]
 
 [dependencies]
+aho-corasick = "1"
 memchr = "2"
 regex = "1"
 rustc-hash = "2"
@@ -45,5 +46,6 @@ required-features = ["cli"]
 all-features = true
 
 [profile.release]
-lto = "thin"
+lto = "fat"
 codegen-units = 1
+strip = "symbols"

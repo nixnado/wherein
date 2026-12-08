@@ -1,33 +1,48 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 
 //! The `wherein` command: the files of a Git project that a question is about, as text for a
 //! language model or as a ranked list.
 
 use std::{
-    io::{self, IsTerminal, Write},
+    io::{self, IsTerminal, Read, Write},
     path::PathBuf,
     process::ExitCode,
 };
 
-use wherein::{Budget, Files, Shown};
+use wherein::{Budget, Config, Files, Shown};
+
+/// Maximum query bytes read from piped stdin (`wherein -` or piped stdin with no question args).
+const MAX_STDIN_QUERY_BYTES: u64 = 64 * 1024;
 
 const USAGE: &str = "\
 wherein: find the files of a project that a question is about
 
-Usage: wherein [options] <question>...
+Usage: wherein [options] [<question>... | -]
 
 Prints the text to put in front of a language model: a map of the project with what its files
 define and, within a budget, the parts of the best-matching files. Files that usually hold
 credentials are never read, and credential-shaped values are replaced.
 
+Multi-line prompts, stack traces, or pasted source code can be passed as arguments or piped on
+stdin (up to 64 KiB): `pbpaste | wherein --agent` or `wherein --agent - < prompt.txt`.
+
 Options:
-  -C, --root <dir>  The project, a Git repository (default: the current folder)
-      --agent       For an agent that reads files itself: the map and the likely places to
-                    start, with no file contents
-      --list [<n>]  The n best files, best first, with their scores and reasons (default 10)
-      --json        Print JSON instead of text
-  -h, --help        Print this help
-  -V, --version     Print the version
+  -C, --root <dir>     The project, a Git repository (default: the current folder)
+      --config <file>  Explicit TOML config for extra path exclusions and redaction rules
+                       (never auto-loaded from inside the target repository)
+      --agent          For an agent that reads files itself: the map and the likely places to
+                       start, with no file contents
+      --list [<n>]     The n best files, best first, with their scores and reasons (default 10)
+      --json           Print JSON instead of text
+  -h, --help           Print this help
+  -V, --version        Print the version
+
+Config file keys (all optional arrays of strings, passed explicitly via --config):
+  ignore_paths    = [\"generated/\", \"fixtures/big.json\"]
+  ignore_regex    = ['.*_pb2\\.py$', '(^|/)snapshots/']
+  redact_literals = [\"INTERNAL_STATIC_KEY\"]
+  redact_regex    = ['\\bCORP-[A-Z0-9]{16,}\\b', '(?s)BEGIN_CUSTOM.*?END_CUSTOM']
+  allow_redact    = [\"credential: key\", \"AKIAIOSFODNN7EXAMPLE\"]
 ";
 
 enum Output {
@@ -37,6 +52,7 @@ enum Output {
 
 struct Arguments {
     root: PathBuf,
+    config: Option<PathBuf>,
     budget: Budget,
     output: Output,
     json: bool,
@@ -46,6 +62,7 @@ struct Arguments {
 fn parse(mut given: impl Iterator<Item = String>) -> Result<Option<Arguments>, String> {
     let mut arguments = Arguments {
         root: PathBuf::from("."),
+        config: None,
         budget: Budget::ASK,
         output: Output::Context,
         json: false,
@@ -67,6 +84,10 @@ fn parse(mut given: impl Iterator<Item = String>) -> Result<Option<Arguments>, S
                 let folder = given.next().ok_or("--root needs a folder")?;
                 arguments.root = PathBuf::from(folder);
             }
+            "--config" => {
+                let file = given.next().ok_or("--config needs a file path")?;
+                arguments.config = Some(PathBuf::from(file));
+            }
             "--agent" => arguments.budget = Budget::AGENT,
             "--json" => arguments.json = true,
             "--list" => {
@@ -81,10 +102,36 @@ fn parse(mut given: impl Iterator<Item = String>) -> Result<Option<Arguments>, S
             }
             "--" => words.extend(given.by_ref()),
             option if option.starts_with('-') && option.len() > 1 => {
-                return Err(format!("unknown option {option}"));
+                return Err(format!("unknown option {option:?}"));
             }
             word => words.push(word.to_owned()),
         }
+    }
+    let read_stdin =
+        words.len() == 1 && words[0] == "-" || (words.is_empty() && !io::stdin().is_terminal());
+    if read_stdin {
+        let mut bytes = Vec::new();
+        io::stdin()
+            .lock()
+            .take(MAX_STDIN_QUERY_BYTES)
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("cannot read stdin: {error}"))?;
+        let text = match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(error) if error.utf8_error().error_len().is_none() => {
+                // Truncated mid-codepoint at the 64 KiB cap; keep the valid UTF-8 prefix.
+                let valid = error.utf8_error().valid_up_to();
+                let mut raw = error.into_bytes();
+                raw.truncate(valid);
+                String::from_utf8(raw).expect("valid UTF-8 prefix")
+            }
+            Err(_) => return Err("stdin prompt must be valid UTF-8".to_owned()),
+        };
+        if text.trim().is_empty() {
+            return Err("no question given".to_owned());
+        }
+        arguments.question = text;
+        return Ok(Some(arguments));
     }
     if words.is_empty() {
         return Err("no question given".to_owned());
@@ -102,10 +149,20 @@ fn size(bytes: u64) -> String {
 }
 
 fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
+    let config = match &arguments.config {
+        Some(path) => Config::from_file(path)?,
+        None => Config::default(),
+    };
     let mut out = io::stdout().lock();
     match arguments.output {
         Output::List(count) => {
-            let ranked = wherein::rank(&arguments.root, Files::Git, &arguments.question)?;
+            let ranked = wherein::rank_with_config(
+                &arguments.root,
+                Files::Git,
+                &arguments.question,
+                &[],
+                &config,
+            )?;
             let best = &ranked[..count.min(ranked.len())];
             if arguments.json {
                 serde_json::to_writer_pretty(&mut out, best)?;
@@ -118,11 +175,13 @@ fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Output::Context => {
-            let selection = wherein::gather(
+            let selection = wherein::gather_with_config(
                 &arguments.root,
                 Files::Git,
                 &arguments.question,
+                &[],
                 arguments.budget,
+                &config,
             )?;
             if io::stderr().is_terminal() {
                 eprintln!("{}", summary(&selection));

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 
 //! Which files a question is about. Every file gets a score from four kinds of evidence: being
 //! named in the question, a path or a definition that matches a word of it, and its text, scored
@@ -16,7 +16,7 @@ use rustc_hash::FxHashMap;
 
 use crate::{definitions::regex, index::Source};
 
-const MAX_QUERY_CHARS: usize = 4_000;
+const MAX_QUERY_CHARS: usize = 16_000;
 const MAX_TERMS: usize = 32;
 const NAMED: f64 = 30.0;
 const NAMED_BY_FILE_NAME: f64 = 25.0;
@@ -97,14 +97,16 @@ fn each_hyphenated<'a>(text: &'a str, mut each: impl FnMut(&'a str)) {
 }
 
 /// Byte classes for ASCII identifier scanning:
-/// `0` = separator (including non-ASCII bytes), `1` = ASCII digit, `2` = ASCII letter or `_`.
+/// `0` = separator (including non-ASCII bytes), `1` = ASCII digit, `3` = ASCII letter or `_`.
+/// Bit 0 marks any identifier byte (so bitwise AND across bytes checks all continue at once);
+/// bit 1 marks an identifier start byte (`>= 2`).
 const IDENT_CLASS: [u8; 256] = {
     let mut table = [0u8; 256];
     let mut byte = 0usize;
     while byte < 256 {
         let ch = byte as u8;
         if ch.is_ascii_alphabetic() || ch == b'_' {
-            table[byte] = 2;
+            table[byte] = 3;
         } else if ch.is_ascii_digit() {
             table[byte] = 1;
         }
@@ -127,6 +129,145 @@ const STOP_WORDS: &[&str] = &[
     "between", "through", "per", "via", "etc", "thing", "way", "work", "one", "isn", "doesn",
     "fine", "okay", "sure", "yes",
 ];
+
+/// Language syntax, standard-library types, and stack-trace filler words that are deprioritized
+/// ONLY when a long or code-heavy prompt produces more than [`MAX_TERMS`] candidate terms. Short
+/// prompts (`<= 32` terms) keep these words normally so queries like `"where do we use unwrap"`
+/// still work as expected.
+const CODE_BOILERPLATE: &[&str] = &[
+    "alloc",
+    "assert",
+    "async",
+    "await",
+    "backtrace",
+    "begin",
+    "bool",
+    "break",
+    "byte",
+    "case",
+    "catch",
+    "char",
+    "class",
+    "clone",
+    "col",
+    "collect",
+    "const",
+    "continue",
+    "core",
+    "crate",
+    "def",
+    "default",
+    "elif",
+    "else",
+    "end",
+    "enum",
+    "eprintln",
+    "err",
+    "error",
+    "expect",
+    "export",
+    "false",
+    "filter",
+    "finally",
+    "float",
+    "format",
+    "func",
+    "function",
+    "help",
+    "i32",
+    "i64",
+    "impl",
+    "import",
+    "int",
+    "interface",
+    "isize",
+    "iter",
+    "len",
+    "lib",
+    "line",
+    "main",
+    "map",
+    "match",
+    "mod",
+    "mut",
+    "nil",
+    "none",
+    "note",
+    "null",
+    "option",
+    "package",
+    "panic",
+    "panicked",
+    "pass",
+    "pop",
+    "println",
+    "private",
+    "protected",
+    "pub",
+    "public",
+    "push",
+    "raise",
+    "ref",
+    "result",
+    "return",
+    "self",
+    "set",
+    "some",
+    "src",
+    "stack",
+    "static",
+    "std",
+    "str",
+    "string",
+    "struct",
+    "super",
+    "switch",
+    "test",
+    "thread",
+    "throw",
+    "todo",
+    "trait",
+    "true",
+    "try",
+    "type",
+    "u32",
+    "u64",
+    "uint",
+    "unwrap",
+    "usize",
+    "var",
+    "vec",
+    "void",
+    "warning",
+    "yield",
+];
+
+/// Bounds very large prompts (such as pasted build logs or source files) to at most
+/// [`MAX_QUERY_CHARS`] characters while preserving both the start and the end of the prompt,
+/// where the user's actual question usually sits.
+fn bound_query_text(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.len() <= MAX_QUERY_CHARS {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let half = MAX_QUERY_CHARS / 2;
+    let total_chars = text.chars().count();
+    if total_chars <= MAX_QUERY_CHARS {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let head_end = text
+        .char_indices()
+        .nth(half)
+        .map_or(text.len(), |(idx, _)| idx);
+    let tail_start = text
+        .char_indices()
+        .nth(total_chars - half)
+        .map_or(0, |(idx, _)| idx);
+    let mut bounded = String::with_capacity(head_end + (text.len() - tail_start) + 1);
+    bounded.push_str(&text[..head_end]);
+    bounded.push('\n');
+    bounded.push_str(&text[tail_start..]);
+    std::borrow::Cow::Owned(bounded)
+}
 
 /// The forms one word is compared in: lower case, with a plural `s` dropped, so `casks` matches
 /// `cask` and `Tests` matches `test`.
@@ -279,44 +420,123 @@ pub(crate) struct Query {
     /// Precomputed 64-bit hashes of each normalized query term, for O(log N) lookup in
     /// [`crate::Workspace`]'s cached term-frequency tables.
     term_hashes: [u64; MAX_TERMS],
+    /// 256-bit bloom filter of query terms' 3-byte lowercase prefixes, letting [`crate::Workspace`]
+    /// skip scanning a cached file's definitions in four bitwise ops when no definition can match.
+    pub(crate) prefix_bloom: [u64; 4],
     lengths: RangeInclusive<usize>,
 }
 
 impl Query {
     pub fn new(text: &str, extensions: &HashSet<String>) -> Self {
-        let text: String = text.chars().take(MAX_QUERY_CHARS).collect();
-        let lower = if may_have_link(&text) {
-            LINK.replace_all(&text, " ").to_lowercase()
+        let bounded = bound_query_text(text);
+        let no_links = if may_have_link(&bounded) {
+            LINK.replace_all(&bounded, " ")
         } else {
-            text.to_lowercase()
+            std::borrow::Cow::Borrowed(bounded.as_ref())
         };
-        let mut terms: Vec<String> = Vec::new();
+        let lower = no_links.to_lowercase();
+
+        struct Candidate {
+            term: String,
+            count: u16,
+            is_compound: bool,
+            first_pos: usize,
+            last_pos: usize,
+        }
+        let mut candidates: Vec<Candidate> = Vec::new();
+        let mut index_of: FxHashMap<String, usize> = FxHashMap::default();
+        let mut seen_pos = 0usize;
+        let mut record = |term: String, is_compound: bool| {
+            let pos = seen_pos;
+            seen_pos += 1;
+            if let Some(&idx) = index_of.get(&term) {
+                let entry = &mut candidates[idx];
+                entry.count = entry.count.saturating_add(1);
+                entry.is_compound |= is_compound;
+                entry.last_pos = pos;
+            } else {
+                let idx = candidates.len();
+                index_of.insert(term.clone(), idx);
+                candidates.push(Candidate {
+                    term,
+                    count: 1,
+                    is_compound,
+                    first_pos: pos,
+                    last_pos: pos,
+                });
+            }
+        };
+
         // "read-only" in a question is most likely `read_only` in the code.
         each_hyphenated(&lower, |phrase| {
             let joined = normalized(&phrase.replace('-', "_"));
-            if joined.len() >= 3 && !terms.contains(&joined) {
-                terms.push(joined);
+            if joined.len() >= 3 {
+                record(joined, true);
             }
         });
-        for token in tokens(&lower) {
+        // Scan `no_links` (preserving original case) so camelCase identifiers pasted into a
+        // prompt (for example `DirCursor` or `stripControls`) split into their constituent terms
+        // in addition to the full normalized identifier.
+        for token in tokens(&no_links) {
+            let whole_is_compound = token.contains('_')
+                || (token.bytes().any(|b| b.is_ascii_lowercase())
+                    && token.bytes().any(|b| b.is_ascii_uppercase()));
+            let mut is_first_emission = true;
             terms_of(token, |term| {
+                let compound = is_first_emission && whole_is_compound;
+                is_first_emission = false;
                 // Naming a file type, as in "configuration.nix", says nothing about which file is
                 // meant.
                 if term.len() >= 3
                     && !STOP_WORDS.contains(&term.as_str())
                     && !extensions.contains(&term)
-                    && !terms.contains(&term)
                 {
-                    terms.push(term);
+                    record(term, compound);
                 }
             });
         }
-        terms.truncate(MAX_TERMS);
+
+        let terms: Vec<String> = if candidates.len() <= MAX_TERMS {
+            candidates.into_iter().map(|c| c.term).collect()
+        } else {
+            // Long multi-line prompts, stack traces, or pasted code can easily exceed 32 unique
+            // terms. Prioritize domain-specific and compound identifiers over syntax boilerplate
+            // so symbols at the bottom of a pasted snippet are not dropped.
+            let tail_cutoff = seen_pos.saturating_sub(seen_pos / 5).max(1);
+            let head_cutoff = (seen_pos / 5).max(1);
+            candidates.sort_by(|a, b| {
+                let key = |c: &Candidate| -> (u8, u8, u8, u16, usize) {
+                    let is_boiler = CODE_BOILERPLATE.contains(&c.term.as_str());
+                    let tier = if is_boiler {
+                        0
+                    } else if c.is_compound && c.term.len() >= 5 {
+                        3
+                    } else if c.term.len() >= 4 {
+                        2
+                    } else {
+                        1
+                    };
+                    let near_edge =
+                        u8::from(c.first_pos < head_cutoff || c.last_pos >= tail_cutoff);
+                    let repeated = u8::from(c.count >= 2);
+                    (tier, near_edge, repeated, c.count, c.term.len())
+                };
+                key(b)
+                    .cmp(&key(a))
+                    .then_with(|| a.first_pos.cmp(&b.first_pos))
+            });
+            candidates
+                .into_iter()
+                .take(MAX_TERMS)
+                .map(|c| c.term)
+                .collect()
+        };
         let mut first_mask = [0u32; 256];
         let mut second_mask = [0u32; 256];
         let mut third_mask = [0u32; 256];
         let mut len3_mask = 0u32;
         let mut term_hashes = [0u64; MAX_TERMS];
+        let mut prefix_bloom = [0u64; 4];
         let (mut shortest, mut longest) = (usize::MAX, 0);
         for (index, term) in terms.iter().enumerate() {
             let bit = 1u32 << index;
@@ -334,6 +554,7 @@ impl Query {
                 len3_mask |= bit;
             }
             term_hashes[index] = term_fingerprint(bytes);
+            bloom_set(&mut prefix_bloom, prefix3_hash(b0, b1, b2));
             shortest = shortest.min(bytes.len());
             longest = longest.max(bytes.len());
         }
@@ -345,6 +566,7 @@ impl Query {
             third_mask,
             len3_mask,
             term_hashes,
+            prefix_bloom,
             lengths: shortest..=longest,
         }
     }
@@ -371,6 +593,21 @@ impl Query {
     /// one term matched.
     #[inline]
     fn count_token(&self, tok: &[u8], frequencies: &mut [u32]) -> bool {
+        if tok.len() < 3 {
+            return false;
+        }
+        // Branchless 2-byte adjacent prefilter: every matching term (len >= 3) must have its first
+        // two bytes consecutively inside `tok[..tok.len() - 1]`. Rejects ~98% of snake_case and
+        // camelCase identifiers without running the case/underscore splitter.
+        let mut prev = self.first_mask[usize::from(tok[0])];
+        let mut pair_hit = 0u32;
+        for &byte in &tok[1..tok.len() - 1] {
+            pair_hit |= prev & self.second_mask[usize::from(byte)];
+            prev = self.first_mask[usize::from(byte)];
+        }
+        if pair_hit == 0 {
+            return false;
+        }
         let mut matched = false;
         each_raw_bytes(tok, |raw| {
             if let Some(index) = self.position_bytes(raw) {
@@ -413,7 +650,7 @@ impl Query {
 fn tokens_bytes(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
     let mut at = 0;
     std::iter::from_fn(move || {
-        while at < bytes.len() && IDENT_CLASS[usize::from(bytes[at])] != 2 {
+        while at < bytes.len() && IDENT_CLASS[usize::from(bytes[at])] < 2 {
             at += 1;
         }
         if at == bytes.len() {
@@ -434,7 +671,7 @@ pub(crate) fn tokens(text: &str) -> impl Iterator<Item = &str> {
     let bytes = text.as_bytes();
     let mut at = 0;
     std::iter::from_fn(move || {
-        while at < bytes.len() && IDENT_CLASS[usize::from(bytes[at])] != 2 {
+        while at < bytes.len() && IDENT_CLASS[usize::from(bytes[at])] < 2 {
             at += 1;
         }
         if at == bytes.len() {
@@ -511,10 +748,15 @@ pub(crate) enum Reason {
 }
 
 impl Reason {
-    pub fn describe(&self) -> String {
+    pub fn describe_with(&self, config: &crate::Config) -> String {
         match self {
             Self::Named => "named in the task".to_owned(),
-            Self::Defines(name) => format!("defines {name}"),
+            Self::Defines(name) => {
+                format!(
+                    "defines {}",
+                    crate::context::clean_inline_with(name, config)
+                )
+            }
             Self::Path(term) => format!("its path matches \"{term}\""),
             Self::Mentions(term) => format!("mentions \"{term}\""),
         }
@@ -605,12 +847,56 @@ pub(crate) struct Scan {
     pub(crate) identifiers: Arc<[u64]>,
 }
 
+/// Sets one bit in a 256-bit bloom filter from a well-mixed 64-bit hash.
+#[inline(always)]
+pub(crate) fn bloom_set(bloom: &mut [u64; 4], hash: u64) {
+    bloom[(hash as usize) & 3] |= 1u64 << ((hash >> 2) & 63);
+}
+
+/// Tests one bit in a 256-bit bloom filter from a well-mixed 64-bit hash.
+#[inline(always)]
+fn bloom_may_contain(bloom: &[u64; 4], hash: u64) -> bool {
+    (bloom[(hash as usize) & 3] & (1u64 << ((hash >> 2) & 63))) != 0
+}
+
+/// Well-mixed hash of a 3-byte ASCII lowercase prefix.
+#[inline(always)]
+pub(crate) fn prefix3_hash(b0: u8, b1: u8, b2: u8) -> u64 {
+    const K: u64 = 0xf135_7aea_2e62_a9c5;
+    let word = u32::from_ne_bytes([
+        b0.to_ascii_lowercase(),
+        b1.to_ascii_lowercase(),
+        b2.to_ascii_lowercase(),
+        0,
+    ]) as u64;
+    let hash = word.wrapping_mul(K);
+    hash ^ (hash >> 32)
+}
+
+/// Builds a 256-bit bloom filter of 3-byte lowercase prefixes across all definition names and
+/// their identifier split parts, for fast rejection in [`crate::Workspace`].
+pub(crate) fn definition_bloom(names: &[&[u8]]) -> [u64; 4] {
+    let mut bloom = [0u64; 4];
+    for &name in names {
+        if name.len() >= 3 {
+            bloom_set(&mut bloom, prefix3_hash(name[0], name[1], name[2]));
+        }
+        each_raw_bytes(name, |raw| {
+            if raw.len() >= 3 {
+                bloom_set(&mut bloom, prefix3_hash(raw[0], raw[1], raw[2]));
+            }
+        });
+    }
+    bloom
+}
+
 /// Query-independent scan data cached per file by [`crate::Workspace`]: no raw text, only token
 /// counts, identifier fingerprints and sorted `(normalized_term_hash, frequency)` pairs.
 pub(crate) struct CachedScan {
     pub(crate) length: u32,
     pub(crate) identifiers: Arc<[u64]>,
     pub(crate) term_counts: Box<[(u64, u32)]>,
+    term_bloom: [u64; 4],
 }
 
 impl CachedScan {
@@ -619,6 +905,9 @@ impl CachedScan {
         let mut frequencies = Frequencies::zeros(query.terms.len());
         let out = frequencies.as_mut_slice();
         for (dst, &hash) in out.iter_mut().zip(&query.term_hashes[..query.terms.len()]) {
+            if !bloom_may_contain(&self.term_bloom, hash) {
+                continue;
+            }
             if let Ok(index) = self
                 .term_counts
                 .binary_search_by_key(&hash, |&(key, _)| key)
@@ -701,7 +990,11 @@ impl SeenTable {
 
     #[inline(always)]
     fn probe_or_insert(&mut self, key: u64) -> SeenState {
-        let mask = self.slots.len() - 1;
+        let len = self.slots.len();
+        if len == 0 {
+            return SeenState::New(self.grow_and_insert(key));
+        }
+        let mask = len - 1;
         let generation = self.generation;
         let mut index = (key as usize) & mask;
         loop {
@@ -831,23 +1124,35 @@ pub(crate) fn hits(path: &str, names: &[&[u8]], query: &Query, scratch: &mut Scr
         if exact_mask == all_mask {
             break;
         }
-        if name.len() >= 3 {
-            let mut exact_candidates = query.prefix_mask(name) & !exact_mask;
-            if exact_candidates != 0 {
-                let nlen = normalized_len(name);
-                while exact_candidates != 0 {
-                    let term_index = exact_candidates.trailing_zeros() as usize;
-                    exact_candidates &= exact_candidates - 1;
-                    let term = terms[term_index].as_bytes();
-                    if term.len() == nlen && name[..nlen].eq_ignore_ascii_case(term) {
-                        def_slots[term_index] = Some((index, true));
-                        exact_mask |= 1u32 << term_index;
-                        any_mask |= 1u32 << term_index;
-                    }
+        if name.len() < 3 {
+            continue;
+        }
+        // Branchless 2-byte adjacent prefilter: every matching term (exact or split part) has
+        // length >= 3, so its first two bytes must occur consecutively inside `name[..len - 1]`.
+        let mut prev = query.first_mask[usize::from(name[0])];
+        let mut pair_hit = 0u32;
+        for &byte in &name[1..name.len() - 1] {
+            pair_hit |= prev & query.second_mask[usize::from(byte)];
+            prev = query.first_mask[usize::from(byte)];
+        }
+        if (pair_hit & !exact_mask) == 0 {
+            continue;
+        }
+        let mut exact_candidates = query.prefix_mask(name) & !exact_mask;
+        if exact_candidates != 0 {
+            let nlen = normalized_len(name);
+            while exact_candidates != 0 {
+                let term_index = exact_candidates.trailing_zeros() as usize;
+                exact_candidates &= exact_candidates - 1;
+                let term = terms[term_index].as_bytes();
+                if term.len() == nlen && name[..nlen].eq_ignore_ascii_case(term) {
+                    def_slots[term_index] = Some((index, true));
+                    exact_mask |= 1u32 << term_index;
+                    any_mask |= 1u32 << term_index;
                 }
             }
         }
-        let needed_partly = all_mask & !any_mask;
+        let needed_partly = all_mask & !any_mask & pair_hit;
         if needed_partly != 0 {
             let mut found_partly = 0u32;
             each_raw_bytes(name, |raw| {
@@ -906,8 +1211,25 @@ pub(crate) fn defines(names: &[&[u8]], scratch: &mut Scratch) -> Arc<[u64]> {
     Arc::from(prints.as_slice())
 }
 
+const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+
+/// True when all 8 bytes are ASCII `<= 0x40` (whitespace, control, punctuation, digits), so none
+/// can start an identifier (`A-Z`, `_`, `a-z` are all `>= 0x41`).
+#[inline(always)]
+fn all_non_ident_start_8(word: u64) -> bool {
+    (word & SWAR_HI) == 0 && ((word + 0x3f3f_3f3f_3f3f_3f3f) & SWAR_HI) == 0
+}
+
+#[inline(always)]
+fn all_lowercase_ident(bytes: &[u8]) -> bool {
+    // Every byte in `bytes` already satisfies `IDENT_CLASS[b] != 0` (`A-Z`, `a-z`, `0-9`, `_`),
+    // so `b >= b'a'` holds iff every byte is lowercase ASCII `a-z` (no split trigger).
+    bytes.iter().all(|&byte| byte >= b'a')
+}
+
 pub(crate) fn scan(bytes: &[u8], query: &Query, scratch: &mut Scratch) -> Scan {
     let has_terms = !query.terms.is_empty();
+    let has_len3 = query.len3_mask != 0;
     let mut frequencies = Frequencies::zeros(query.terms.len());
     let freqs = frequencies.as_mut_slice();
     let mut length = 0u32;
@@ -917,22 +1239,37 @@ pub(crate) fn scan(bytes: &[u8], query: &Query, scratch: &mut Scratch) -> Scan {
     let len = bytes.len();
     let mut at = 0;
     while at < len {
-        let first_byte = bytes[at];
-        if IDENT_CLASS[usize::from(first_byte)] != 2 {
+        if IDENT_CLASS[usize::from(bytes[at])] < 2 {
             at += 1;
-            continue;
-        }
-        let start = at;
-        let mut min_byte = first_byte;
-        at += 1;
-        while at < len {
-            let byte = bytes[at];
-            if IDENT_CLASS[usize::from(byte)] == 0 {
+            if at < len && IDENT_CLASS[usize::from(bytes[at])] < 2 {
+                at += 1;
+                while at + 8 <= len {
+                    let word = u64::from_ne_bytes(bytes[at..at + 8].try_into().unwrap());
+                    if !all_non_ident_start_8(word) {
+                        break;
+                    }
+                    at += 8;
+                }
+                while at < len && IDENT_CLASS[usize::from(bytes[at])] < 2 {
+                    at += 1;
+                }
+            }
+            if at == len {
                 break;
             }
-            if byte < min_byte {
-                min_byte = byte;
-            }
+        }
+        let start = at;
+        at += 1;
+        while at + 4 <= len
+            && (IDENT_CLASS[usize::from(bytes[at])]
+                & IDENT_CLASS[usize::from(bytes[at + 1])]
+                & IDENT_CLASS[usize::from(bytes[at + 2])]
+                & IDENT_CLASS[usize::from(bytes[at + 3])])
+                != 0
+        {
+            at += 4;
+        }
+        while at < len && IDENT_CLASS[usize::from(bytes[at])] != 0 {
             at += 1;
         }
         length += 1;
@@ -944,9 +1281,7 @@ pub(crate) fn scan(bytes: &[u8], query: &Query, scratch: &mut Scratch) -> Scan {
                 SeenState::New(slot_index) => {
                     idents.push(print);
                     if has_terms {
-                        // Every split trigger (`_`, `A-Z`, `0-9`) is `< b'a'`; all-lowercase
-                        // tokens cannot split, so test the whole token directly via prefix masks.
-                        let hit = if min_byte >= b'a' {
+                        let hit = if all_lowercase_ident(tok) {
                             if let Some(index) = query.position_bytes(tok) {
                                 freqs[index] = freqs[index].saturating_add(1);
                                 true
@@ -962,7 +1297,7 @@ pub(crate) fn scan(bytes: &[u8], query: &Query, scratch: &mut Scratch) -> Scan {
                     }
                 }
                 SeenState::Seen(true) => {
-                    if min_byte >= b'a' {
+                    if all_lowercase_ident(tok) {
                         if let Some(index) = query.position_bytes(tok) {
                             freqs[index] = freqs[index].saturating_add(1);
                         }
@@ -972,7 +1307,7 @@ pub(crate) fn scan(bytes: &[u8], query: &Query, scratch: &mut Scratch) -> Scan {
                 }
                 SeenState::Seen(false) => {}
             }
-        } else if tok_len == 3 && has_terms {
+        } else if tok_len == 3 && has_len3 {
             query.count_three(&bytes[start..at], freqs);
         }
     }
@@ -1012,12 +1347,36 @@ pub(crate) fn scan_for_cache(bytes: &[u8], scratch: &mut CacheScratch) -> Cached
     let len = bytes.len();
     let mut at = 0;
     while at < len {
-        if IDENT_CLASS[usize::from(bytes[at])] != 2 {
+        if IDENT_CLASS[usize::from(bytes[at])] < 2 {
             at += 1;
-            continue;
+            if at < len && IDENT_CLASS[usize::from(bytes[at])] < 2 {
+                at += 1;
+                while at + 8 <= len {
+                    let word = u64::from_ne_bytes(bytes[at..at + 8].try_into().unwrap());
+                    if !all_non_ident_start_8(word) {
+                        break;
+                    }
+                    at += 8;
+                }
+                while at < len && IDENT_CLASS[usize::from(bytes[at])] < 2 {
+                    at += 1;
+                }
+            }
+            if at == len {
+                break;
+            }
         }
         let start = at;
         at += 1;
+        while at + 4 <= len
+            && (IDENT_CLASS[usize::from(bytes[at])]
+                & IDENT_CLASS[usize::from(bytes[at + 1])]
+                & IDENT_CLASS[usize::from(bytes[at + 2])]
+                & IDENT_CLASS[usize::from(bytes[at + 3])])
+                != 0
+        {
+            at += 4;
+        }
         while at < len && IDENT_CLASS[usize::from(bytes[at])] != 0 {
             at += 1;
         }
@@ -1065,12 +1424,20 @@ pub(crate) fn scan_for_cache(bytes: &[u8], scratch: &mut CacheScratch) -> Cached
                 .or_insert(occ);
         });
     }
-    let mut term_counts: Vec<(u64, u32)> = term_map.iter().map(|(&k, &v)| (k, v)).collect();
+    let mut term_bloom = [0u64; 4];
+    let mut term_counts: Vec<(u64, u32)> = term_map
+        .iter()
+        .map(|(&hash, &count)| {
+            bloom_set(&mut term_bloom, hash);
+            (hash, count)
+        })
+        .collect();
     term_counts.sort_unstable_by_key(|&(hash, _)| hash);
     CachedScan {
         length,
         identifiers: Arc::from(idents.as_slice()),
         term_counts: term_counts.into_boxed_slice(),
+        term_bloom,
     }
 }
 
@@ -1523,6 +1890,88 @@ mod tests {
         assert!(!query.lower.contains("github"));
         assert!(has_link("see www.example.com/x"));
         assert!(!has_link("see example.rs"));
+    }
+
+    #[test]
+    fn multiline_pasted_code_prioritizes_domain_symbols_over_boilerplate() {
+        let pasted = "\
+I hit a bug while refactoring this handler:
+```rust
+use std::collections::HashMap;
+use std::path::Path;
+pub struct HandlerState {
+    pub items: Vec<String>,
+    pub count: usize,
+    pub enabled: bool,
+}
+impl HandlerState {
+    pub fn process_default(&mut self, input: Option<String>) -> Result<Vec<u64>, String> {
+        let mut out = Vec::new();
+        for line in self.items.iter() {
+            if line.is_empty() {
+                continue;
+            }
+            out.push(line.len() as u64);
+        }
+        if out.is_empty() {
+            return Err(String::from(\"empty\"));
+        }
+        assert!(self.enabled);
+        println!(\"{:?}\", out.clone());
+        Ok(out)
+    }
+}
+```
+Why does DirCursor fail when round_refund_cents runs under retry_backoff?
+";
+        let exts: HashSet<String> = ["rs"].into_iter().map(str::to_owned).collect();
+        let query = Query::new(pasted, &exts);
+        assert!(query.terms.len() <= MAX_TERMS);
+        assert!(
+            query.terms.iter().any(|t| t == "round_refund_cent"),
+            "missing snake_case symbol at bottom: {:?}",
+            query.terms
+        );
+        assert!(
+            query.terms.iter().any(|t| t == "retry_backoff"),
+            "missing retry_backoff at bottom: {:?}",
+            query.terms
+        );
+        assert!(
+            query.terms.iter().any(|t| t == "dircursor"),
+            "missing camelCase symbol DirCursor: {:?}",
+            query.terms
+        );
+        assert!(
+            query.terms.iter().any(|t| t == "cursor"),
+            "camelCase DirCursor should split into cursor: {:?}",
+            query.terms
+        );
+
+        // Short prompt still keeps code keywords like `unwrap`.
+        let short = Query::new("where do we use unwrap", &exts);
+        assert!(
+            short.terms.iter().any(|t| t == "unwrap"),
+            "{:?}",
+            short.terms
+        );
+
+        // Oversized > 16 KiB prompt preserves both the opening error and final question.
+        let huge = format!(
+            "top_error_origin: parse_git_index failed\n{}\nfinal question about round_refund_cents",
+            "noise line 1234567890\n".repeat(1_200)
+        );
+        let huge_query = Query::new(&huge, &exts);
+        assert!(
+            huge_query.terms.iter().any(|t| t == "parse_git_index"),
+            "missing head symbol: {:?}",
+            huge_query.terms
+        );
+        assert!(
+            huge_query.terms.iter().any(|t| t == "round_refund_cent"),
+            "missing tail symbol: {:?}",
+            huge_query.terms
+        );
     }
 
     #[test]
