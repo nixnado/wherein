@@ -129,6 +129,9 @@ let turn2 = ws.gather(wherein::Files::Git, "how does retry backoff work", wherei
   `wherein::has_link`, and `wherein::redact::secrets` are exported for harnesses that read or
   filter files themselves.
 
+See [docs/USAGE.md](docs/USAGE.md) for the full CLI and Rust library guide (options, JSON schemas,
+exit codes, custom budgets, `focus` paths, `Workspace` sessions, and feature flags).
+
 ## How it works
 
 1. **Overlapped file discovery**: With `Files::Git`, tracked paths are parsed directly from Git's
