@@ -1,0 +1,20 @@
+# Keeps the commit-pinned actions and the locked crates current. The cooldown matches the
+# maintainer's seven-day minimum publish age, so a freshly published (possibly compromised)
+# release is never proposed.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7

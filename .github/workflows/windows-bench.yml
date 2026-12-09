@@ -1,0 +1,106 @@
+name: Windows benchmark
+
+# Started by hand from the Actions tab ("Run workflow"). Runs scripts/windows_check.ps1 on a
+# GitHub-hosted Windows machine: build, lint, every test, then the benchmarks, and uploads
+# windows-diagnostics-report.txt. Cloud machines vary in speed from run to run, so the numbers
+# prove Windows support and show trends; publish numbers measured on real hardware
+# (docs/WINDOWS.md).
+on:
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: Benchmark runs per measurement
+        type: number
+        default: 15
+      extra_repo:
+        description: Real Git repository to benchmark as well (leave empty to skip)
+        type: string
+        default: https://github.com/BurntSushi/ripgrep
+      extra_ref:
+        description: Tag or branch of that repository, fixed so runs stay comparable
+        type: string
+        default: "14.1.1"
+      trace:
+        description: Capture a WPR ETW trace (CPU + FileIO, Windows perf+strace equivalent) and upload wherein-trace.etl
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows-bench:
+    name: Windows diagnostics and benchmark
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install ripgrep (optional comparison)
+        continue-on-error: true
+        shell: powershell
+        run: choco install ripgrep -y --no-progress
+
+      # Inputs are passed through environment variables, never pasted into the script text.
+      - name: Clone the extra repository
+        if: inputs.extra_repo != ''
+        shell: powershell
+        env:
+          EXTRA_REPO: ${{ inputs.extra_repo }}
+          EXTRA_REF: ${{ inputs.extra_ref }}
+        run: git clone --quiet --depth 1 --branch "$env:EXTRA_REF" "$env:EXTRA_REPO" "$env:RUNNER_TEMP\extra-repo"
+
+      - name: Run windows_check.ps1
+        shell: powershell
+        env:
+          RUNS: ${{ inputs.runs }}
+          HAS_EXTRA: ${{ inputs.extra_repo != '' }}
+          TRACE: ${{ inputs.trace }}
+        run: |
+          $arguments = @("-ExecutionPolicy", "Bypass", "-File", "scripts\windows_check.ps1", "-Runs", "$env:RUNS")
+          if ($env:HAS_EXTRA -eq "true") { $arguments += @("-ExtraRepo", "$env:RUNNER_TEMP\extra-repo") }
+          if ($env:TRACE -eq "true") { $arguments += @("-Trace") }
+          powershell @arguments
+          exit $LASTEXITCODE
+
+      - name: Show the report in the run summary
+        if: always()
+        shell: powershell
+        run: |
+          if (Test-Path windows-diagnostics-report.txt) {
+            $fence = '```'
+            @("## Windows diagnostics report", "", "${fence}text") + (Get-Content windows-diagnostics-report.txt) + @($fence) |
+              Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          }
+
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-diagnostics-report
+          path: windows-diagnostics-report.txt
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload ETW trace (when requested)
+        if: always() && inputs.trace
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wherein-windows-etw-trace
+          path: wherein-trace.etl
+          if-no-files-found: warn
+          retention-days: 14

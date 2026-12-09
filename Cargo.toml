@@ -1,0 +1,51 @@
+[package]
+name = "wherein"
+version = "0.1.0"
+description = "Finds the files of a project that a question is about, fast and without an index, and builds safe, budgeted context for a language model"
+edition = "2024"
+rust-version = "1.98"
+license = "Apache-2.0"
+repository = "https://github.com/nixnado/wherein"
+readme = "README.md"
+exclude = [".cargo/", ".github/", "Makefile", "scripts/", "examples/"]
+keywords = ["llm", "context", "code-search", "repository-map", "bm25"]
+categories = ["command-line-utilities", "development-tools", "text-processing"]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "warn"
+
+[features]
+default = ["cli"]
+# The `wherein` command and its JSON output.
+cli = ["serde", "dep:serde_json"]
+serde = ["dep:serde"]
+
+[dependencies]
+aho-corasick = "1"
+memchr = "2"
+regex = "1"
+rustc-hash = "2"
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[[bin]]
+name = "wherein"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
