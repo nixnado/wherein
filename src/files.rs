@@ -51,6 +51,7 @@ fn is_credential_dir(part: &str) -> bool {
             | ".oci"
             | "gcloud"
             | ".password-store"
+            | ".m2"
     )
 }
 
@@ -144,7 +145,17 @@ fn is_credential_name(name: &str) -> bool {
             | ".yarnrc.yml"
             | "auth.json"
             | "kubeconfig"
-    ) {
+            | "_netrc"
+            | ".dev.vars"
+            | ".terraformrc"
+            | "terraform.rc"
+            | ".sentryclirc"
+            | ".databrickscfg"
+    ) || (name.starts_with("kubeconfig.")
+        && !name
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| is_code_or_doc_extension(ext)))
+    {
         return true;
     }
     let ext = name.rsplit_once('.').map(|(_, ext)| ext);
@@ -168,6 +179,7 @@ fn is_credential_name(name: &str) -> bool {
                 | "keychain"
                 | "keychain-db"
                 | "ovpn"
+                | "kubeconfig"
         ) {
             return true;
         }
@@ -176,9 +188,22 @@ fn is_credential_name(name: &str) -> bool {
                 || name.ends_with("_sa.json")
                 || name.contains("service-account")
                 || name.contains("service_account")
-                || name.contains("serviceaccount"))
+                || name.contains("serviceaccount")
+                || name.contains("adminsdk"))
         {
             return true;
+        }
+        // A file that holds nothing but a token or key, such as the `token.json` an OAuth
+        // quickstart writes or a hand-made `api_key.txt`. Design-token files (`tokens.json`) and
+        // tokenizer configs (`tokenizer.json`) are left alone.
+        if matches!(ext, "json" | "txt" | "yaml" | "yml" | "toml") {
+            let stem = &name[..name.len() - ext.len() - 1];
+            if matches!(stem, "token" | "api_key" | "api-key" | "apikey")
+                || stem.ends_with("_token")
+                || stem.ends_with("-token")
+            {
+                return true;
+            }
         }
     }
     // Broad filename keyword match applies only to data, config, text, script, or extensionless
@@ -300,9 +325,15 @@ fn is_generated_name(name: &str) -> bool {
     false
 }
 
+/// Credential files that only their folder identifies, such as the GitHub CLI's `gh/hosts.yml`.
+#[inline]
+fn is_credential_path(lower: &str) -> bool {
+    lower == "gh/hosts.yml" || lower.ends_with("/gh/hosts.yml")
+}
+
 fn credential_like_lower(lower: &str) -> bool {
     let name = lower.rsplit_once('/').map_or(lower, |(_, file)| file);
-    if is_credential_name(name) {
+    if is_credential_name(name) || is_credential_path(lower) {
         return true;
     }
     lower.split('/').any(is_credential_dir)
@@ -310,7 +341,7 @@ fn credential_like_lower(lower: &str) -> bool {
 
 fn private_with_orig(orig: &str, lower: &str, untracked: bool) -> bool {
     let (dir_lower, name) = lower.rsplit_once('/').unwrap_or(("", lower));
-    if is_generated_name(name) || is_credential_name(name) {
+    if is_generated_name(name) || is_credential_name(name) || is_credential_path(lower) {
         return true;
     }
     if is_credential_dir(name) {
@@ -546,6 +577,21 @@ mod tests {
             "gcp/prod-sa.json",
             "keys/deploy_sa.json",
             "cloud/my-service-account.json",
+            "home/_netrc",
+            ".config/gh/hosts.yml",
+            "firebase-adminsdk-x1y2z.json",
+            "kubeconfig.yaml",
+            "clusters/prod.kubeconfig",
+            "worker/.dev.vars",
+            ".m2/settings.xml",
+            ".terraformrc",
+            "terraform.rc",
+            ".sentryclirc",
+            ".databrickscfg",
+            "token.json",
+            "secrets/api_key.txt",
+            "github-token.txt",
+            "ci/deploy_token.yml",
         ] {
             assert!(credential_like(secret), "{secret}");
         }
@@ -561,6 +607,14 @@ mod tests {
             "auth/credentials_provider.go",
             "src/env.test.ts",
             "src/usa.json",
+            "design/tokens.json",
+            "models/tokenizer.json",
+            "src/token.rs",
+            "docs/kubeconfig.md",
+            "gradle.properties",
+            "config/application-prod.yml",
+            "build/settings.xml",
+            "src/gh/hosts.rs",
         ] {
             assert!(!credential_like(ordinary), "{ordinary}");
         }

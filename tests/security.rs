@@ -26,6 +26,59 @@ fn credentials_are_never_read_listed_or_attached() {
     assert!(text.contains("[redacted]"));
 }
 
+#[test]
+fn a_token_in_a_file_name_is_redacted_in_the_map_seeds_and_headers() {
+    let token = "ghp_0123456789abcdefghijABCDEFGHIJ012345";
+    let named = format!("docs/{token}.md");
+    let directory = project(&[
+        (named.as_str(), "refund notes for the gateway\n"),
+        ("src/refund.rs", "pub fn refund() {}\n"),
+    ]);
+    for budget in [Budget::ASK, Budget::AGENT] {
+        let context = gather(directory.path(), "refund notes", budget).unwrap();
+        assert!(!context.text().contains(token), "{}", context.text());
+        assert!(
+            context.text().contains("docs/[redacted].md"),
+            "{}",
+            context.text()
+        );
+    }
+}
+
+#[test]
+fn secrets_in_camel_case_calls_subscripts_and_markup_are_redacted_end_to_end() {
+    let directory = project(&[
+        (
+            "src/Settings.java",
+            "class Settings {\n  String dbPassword = \"camel-secret-1\";\n  void load() {\n    System.setProperty(\"javax.net.ssl.keyStorePassword\", \"camel-secret-2\");\n  }\n}\n",
+        ),
+        (
+            "config/settings.xml",
+            "<settings><server><id>repo</id><password>markup-secret-3</password></server></settings>\n",
+        ),
+        (
+            "app/settings.py",
+            "os.environ[\"API_KEY\"] = \"subscript-secret-4\"\n",
+        ),
+    ]);
+    let context = gather(
+        directory.path(),
+        "where are the settings loaded",
+        Budget::ASK,
+    )
+    .unwrap();
+    let text = context.text();
+    assert!(text.contains("<<<FILE src/Settings.java"), "{text}");
+    for secret in [
+        "camel-secret-1",
+        "camel-secret-2",
+        "markup-secret-3",
+        "subscript-secret-4",
+    ] {
+        assert!(!text.contains(secret), "{secret} leaked:\n{text}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_tracked_folder_swapped_for_a_link_out_of_the_project_is_not_read() {

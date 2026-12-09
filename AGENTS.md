@@ -22,7 +22,7 @@ Instructions and engineering invariants for AI agents and contributors working o
 | `src/workspace.rs` | Stat-validated in-memory multi-turn session cache (`Workspace`) with 256-bit per-file `term_bloom` and `def_bloom` filters |
 | `src/excerpt.rs` | Budgeted file excerpting with exact omitted line ranges (`[... lines X-Y not shown ...]`) |
 | `src/context.rs` | Prompt assembly, ANSI/control/Unicode-Tag/Bidi stripping before redaction, collision-free fence widening (`fence_for_file`) |
-| `src/redact/` (`mod.rs`, `scanners.rs`) | 25 built-in secret redaction rules gated by a single-pass Teddy SIMD `aho-corasick` prefilter + lazy `OnceLock<Regex>` (`mod.rs`) + zero-regex prefilters, bare Bearer, and code-aware sensitive-assignment scanners (`scanners.rs`) |
+| `src/redact/` (`mod.rs`, `scanners.rs`) | 34 built-in secret redaction rules: 30 fixed-shape rules gated by a single-pass Teddy SIMD `aho-corasick` prefilter + lazy `OnceLock<Regex>` (`mod.rs`), plus zero-regex prefilters and scanners for bare Bearer, code-aware sensitive assignments (snake/camel/Pascal keys), quoted keys in calls/hashes/subscripts, and markup elements (`scanners.rs`) |
 | `tests/` (`ranking.rs`, `security.rs`, `workspace.rs`, `config.rs`, `cli.rs`, `common/mod.rs`) | Focused end-to-end integration test suites covering ranking, security boundaries, `Workspace` caching, `--config`, and CLI contracts |
 
 ---

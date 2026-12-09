@@ -59,7 +59,9 @@ pub(crate) fn build_with_config(
     };
     let root_dir = RootDir::open(root);
     let mut cursor = root_dir.as_ref().map(RootDir::cursor);
-    text.push_str(&map_text(
+    // Paths are redacted like file contents: a token committed as a file name must not reach the
+    // model through the map when the same path is already redacted in a file's header.
+    let map = map_text(
         sources,
         &listing,
         MapOptions {
@@ -75,7 +77,8 @@ pub(crate) fn build_with_config(
                 .and_then(|c| c.reread_text(path))
                 .map_or_else(Vec::new, |(text, _)| definitions(path, &text))
         },
-    ));
+    );
+    text.push_str(&config.redact(&map));
     let mut seeds = Vec::new();
     if by_relevance {
         seeds = order
@@ -94,7 +97,13 @@ pub(crate) fn build_with_config(
         if !seeds.is_empty() {
             let lines: Vec<String> = seeds
                 .iter()
-                .map(|seed| format!("{} ({})", seed.path, seed.reason))
+                .map(|seed| {
+                    format!(
+                        "{} ({})",
+                        clean_inline_with(&seed.path, config),
+                        seed.reason
+                    )
+                })
                 .collect();
             text.push_str(&format!(
                 "\nLikely places to start, best first. This is a guess from names and words, not a reading of the code: check them, and search further when they do not fit.\n{}\n",
@@ -124,10 +133,21 @@ pub(crate) fn build_with_config(
         else {
             continue;
         };
-        let stripped = strip_controls(&content, true);
+        let truncated = read < source.size;
+        // A read cut short (the file grew past the per-file cap since it was indexed) can end
+        // inside a token, leaving a fragment too short for any rule to recognise: drop the
+        // partial last line rather than send it.
+        let content = if truncated {
+            match content.rfind('\n') {
+                Some(end) => &content[..=end],
+                None => "",
+            }
+        } else {
+            content.as_str()
+        };
+        let stripped = strip_controls(content, true);
         let found = definitions(&source.path, &stripped);
         let (redacted, line_map) = config.redact_with_line_map(&stripped);
-        let truncated = read < source.size;
         let (shown_text, shown) = excerpt::excerpt_with_line_map(
             &redacted,
             &found,

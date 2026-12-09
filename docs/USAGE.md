@@ -163,7 +163,7 @@ def gather_context(repo_dir: str, question: str) -> dict:
 
 ### Configuration file (`--config`)
 
-By default, `wherein` uses zero config files and runs with its built-in filters and 25 redaction rules. All published performance numbers are measured under this default configuration.
+By default, `wherein` uses zero config files and runs with its built-in filters and 34 redaction rules. All published performance numbers are measured under this default configuration.
 
 When you want custom path exclusions or org-specific redaction rules, pass an explicit config file with `--config <file>`:
 

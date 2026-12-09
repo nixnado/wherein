@@ -21,8 +21,10 @@ below are measured on macOS and Linux (aarch64 via Podman).
 ## Safety and honesty first
 
 - **Credential and noise filtering**: Files that commonly hold secrets (`.env`, `*.env`, private
-  keys, `.npmrc`, cloud configs, keychains, `.tfvars`, `*.tfstate*`, service-account JSON like
-  `*-sa.json`, and more), lock files, test snapshots (`.snap`), minified/compiled artifacts, and
+  keys, `.npmrc`, `.netrc`/`_netrc`, cloud and CLI configs (`.aws`, `.kube`, `kubeconfig.*`,
+  `gh/hosts.yml`, `.m2`, `.terraformrc`, `.dev.vars`), keychains, `.tfvars`, `*.tfstate*`,
+  service-account JSON like `*-sa.json` and `*adminsdk*.json`, token stores like `token.json`, and
+  more), lock files, test snapshots (`.snap`), minified/compiled artifacts, and
   common build/dependency folders (`node_modules`, `target`, `.venv`, `dist`, `__pycache__`,
   `.next`, `.gradle`, etc.) are never read or listed, even if `.gitignore` misses them.
 - **Confined file reading**: Only regular files inside the project root are opened: never symlinks
@@ -31,11 +33,15 @@ below are measured on macOS and Linux (aarch64 via Podman).
   outside the project. On Windows, parent directory reparse points are checked before opening the
   file (best-effort without Unix `openat` directory handles, so a concurrent directory swap race is
   not prevented).
-- **Output redaction and prompt hygiene**: 25 built-in redaction rules (PEM private keys,
-  AWS/GitHub/GitLab/OpenAI/Anthropic/Slack/Google/npm/Stripe/PyPI/Hugging Face/SendGrid/Vault/DigitalOcean/Shopify/Postman/Twilio
-  tokens, JWTs, Slack and Discord webhooks, authorization headers, bare `Bearer` tokens, URL
-  passwords, and code-aware sensitive key assignments including `SECRET_KEY`, `AccountKey`, and
-  `pwd`) replace matches with `[redacted]` across attached excerpts, outlines, and reasons, gated by
+- **Output redaction and prompt hygiene**: 34 built-in redaction rules (PEM private keys,
+  AWS/GitHub/GitLab/OpenAI/Anthropic/Slack/Google/npm/Stripe/PyPI/Hugging Face/SendGrid/Vault/DigitalOcean/Shopify/Postman/Twilio/Atlassian/Grafana/Linear/Doppler
+  tokens, Google OAuth tokens, Stripe webhook secrets, JWTs, Slack and Discord webhooks,
+  authorization headers, bare `Bearer` tokens, URL passwords, and code-aware sensitive values:
+  assignments in snake, kebab, dotted, camelCase and PascalCase (`SECRET_KEY`, `dbPassword`,
+  `AccountKey`, `pwd`), Go `:=` and Ruby `||=`, `String::from("...")`, quoted keys in calls,
+  hashes and subscripts (`define('DB_PASSWORD', '...')`, `os.environ["API_KEY"] = "..."`,
+  `'password' => '...'`), and markup such as `<password>...</password>`) replace matches with
+  `[redacted]` across attached excerpts, the project map, outlines, and reasons, gated by
   a single-pass Teddy SIMD `aho-corasick` prefilter so clean files pay no regex compilation cost.
   ANSI escape codes, control characters, invisible Unicode Tag smuggling (`U+E0000..=U+E007F`),
   zero-width invisibles, and bidirectional overrides are stripped before redaction, and file
@@ -188,7 +194,7 @@ and Rust library guide (options, JSON schemas, exit codes, custom budgets, `focu
 ## Performance
 
 All numbers below are measured using the **default configuration** (no `--config` file; built-in
-filters and 25 redaction rules). Passing an explicit `--config` file adds sub-millisecond startup
+filters and 34 redaction rules). Passing an explicit `--config` file adds sub-millisecond startup
 overhead for parsing and compiling user patterns (plus any regex matching cost on your custom
 rules).
 
@@ -304,8 +310,15 @@ running `wherein` is entirely at your own risk.
 
 Credential path filtering and secret redaction rely on pattern matching and are **best-effort
 safeguards, not a security guarantee**. Secrets in unfamiliar formats or file names can pass
-through. You are solely responsible for reviewing any context produced by `wherein` before sending
+through. Known gaps: a name that ends only in `key` (`STRIPE_KEY`, `cache_key`) is not treated as
+sensitive, because most such names are not secrets; in Go and Ruby code only a quoted value after
+`:=` or `||=` is redacted; and the paths in `--list` and JSON fields are printed as they are so
+tools can open them (the prompt text redacts them). You are solely responsible for reviewing any context produced by `wherein` before sending
 it to a language model, agent, or third-party service.
+
+## Reporting a vulnerability
+
+See [SECURITY.md](SECURITY.md).
 
 ## License
 

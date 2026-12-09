@@ -210,11 +210,23 @@ pub(super) fn each_sensitive_assignment_inner(
         search_from = sep + 1;
 
         let sep_byte = bytes[sep];
+        // Where the assignment operator starts, and whether only a quoted literal counts as a
+        // value: Go `token := "..."` and Ruby `token ||= "..."` are code, where an unquoted value
+        // is almost always another variable.
+        let mut op_start = sep;
+        let mut quoted_only = false;
         if filter_code {
             if sep_byte == b'=' {
-                if matches!(bytes.get(sep + 1), Some(b'=' | b'>'))
-                    || (sep > 0 && matches!(bytes[sep - 1], b'!' | b'=' | b'<' | b'>' | b':'))
-                {
+                let before = |back: usize| sep.checked_sub(back).map(|at| bytes[at]);
+                if matches!(bytes.get(sep + 1), Some(b'=' | b'>')) {
+                    continue;
+                } else if before(1) == Some(b':') && before(2) != Some(b':') {
+                    op_start = sep - 1;
+                    quoted_only = true;
+                } else if before(1) == Some(b'|') && before(2) == Some(b'|') {
+                    op_start = sep - 2;
+                    quoted_only = true;
+                } else if matches!(before(1), Some(b'!' | b'=' | b'<' | b'>' | b':' | b'|')) {
                     continue;
                 }
             } else if matches!(bytes.get(sep + 1), Some(b':' | b'='))
@@ -224,7 +236,7 @@ pub(super) fn each_sensitive_assignment_inner(
             }
         }
 
-        let mut key_end = skip_ws_back(text, sep);
+        let mut key_end = skip_ws_back(text, op_start);
         if key_end == 0 {
             continue;
         }
@@ -245,6 +257,18 @@ pub(super) fn each_sensitive_assignment_inner(
         };
 
         let is_quoted = matches!(bytes[val_start], b'"' | b'\'');
+        if filter_code && !is_quoted {
+            // `let api_token = String::from("...")`: the literal inside is the secret.
+            if let Some(literal_end) = constructed_literal(text, val_start, val_end) {
+                each(val_end, literal_end);
+                floor = literal_end;
+                search_from = literal_end;
+                continue;
+            }
+            if quoted_only {
+                continue;
+            }
+        }
         if filter_code
             && !is_quoted
             && is_code_or_prose_value(
@@ -269,21 +293,34 @@ pub(super) fn each_sensitive_assignment(text: &str, each: impl FnMut(usize, usiz
 }
 
 pub(super) fn redact_sensitive_assignments(text: &str) -> Cow<'_, str> {
-    let mut out: Option<String> = None;
-    let mut copied = 0usize;
-    each_sensitive_assignment(text, |val_start, val_end| {
-        let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
-        buf.push_str(&text[copied..val_start]);
-        buf.push_str(MARK);
-        copied = val_end;
-    });
-    match out {
-        Some(mut buf) => {
-            buf.push_str(&text[copied..]);
-            Cow::Owned(buf)
-        }
-        None => Cow::Borrowed(text),
+    replace_spans(text, |text, each| each_sensitive_assignment(text, each))
+}
+
+/// When `text[val_start..val_end]` is a constructor call that wraps a string literal, as in
+/// `String::from("...")`, `SecretString::new("...")` or `Some("...")`, the end of that literal,
+/// which starts at `val_end` and is followed by `)`. Lookups such as `env::var("NAME")` or
+/// `getenv("NAME")` are not constructors, so the name of a variable is left readable.
+fn constructed_literal(text: &str, val_start: usize, val_end: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let call = bytes[val_start..val_end].strip_suffix(b"(")?;
+    if !call
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b':')
+    {
+        return None;
     }
+    let name = match call.iter().rposition(|&b| b == b':') {
+        Some(colon) => &call[colon + 1..],
+        None => call,
+    };
+    if !matches!(name, b"from" | b"new" | b"Some") || name.len() == call.len() && name != b"Some" {
+        return None;
+    }
+    if !matches!(bytes.get(val_end), Some(b'"' | b'\'')) {
+        return None;
+    }
+    let literal_end = scan_assigned_value(text, val_end)?;
+    (bytes.get(literal_end) == Some(&b')')).then_some(literal_end)
 }
 
 /// Returns `true` when an unquoted RHS after `=` or `:` is clearly code syntax (type annotation,
@@ -340,6 +377,21 @@ fn is_code_or_prose_value(
 
     let core = trim_trailing_code_punct(val);
     if core.is_empty() || is_type_or_literal_keyword(core) {
+        return true;
+    }
+    // Another camelCase variable with a sensitive name (`this.accessToken = accessToken;`), not
+    // the secret itself. A literal such as `supersecret` has no camelCase word break.
+    if core[0].is_ascii_lowercase()
+        && core
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+        && sensitive_word_len(core, core.len()).is_some_and(|word| {
+            let start = core.len() - word;
+            start > 0
+                && core[start].is_ascii_uppercase()
+                && (core[start - 1].is_ascii_lowercase() || core[start - 1].is_ascii_digit())
+        })
+    {
         return true;
     }
 
@@ -439,6 +491,13 @@ fn is_type_or_literal_keyword(core: &[u8]) -> bool {
             | b"ref"
             | b"dyn"
             | b"impl"
+            | b"await"
+            | b"async"
+            | b"new"
+            | b"yield"
+            | b"typeof"
+            | b"move"
+            | b"try"
     )
 }
 
@@ -494,71 +553,69 @@ fn skip_ws_fwd(text: &str, mut at: usize) -> usize {
     at
 }
 
-/// Checks whether `bytes[..end]` ends with `(?i-u:\b(?:[a-z0-9]+[_.-])*(?:secret|...))` starting
-/// at or after `floor`. Returns the earliest valid match start `>= floor`.
-fn match_sensitive_key_back(bytes: &[u8], end: usize, floor: usize) -> Option<usize> {
+/// The sensitive words a key may end in, as parts joined by an optional `_` or `-`
+/// (`api_key`, `api-key`, `apikey`). No word is a suffix of another, so at most one matches at a
+/// given end. Kept in step with `KEY` in the reference patterns.
+const SENSITIVE_WORDS: &[&[&[u8]]] = &[
+    &[b"secret"],
+    &[b"token"],
+    &[b"password"],
+    &[b"passwd"],
+    &[b"passphrase"],
+    &[b"pwd"],
+    &[b"db", b"pass"],
+    &[b"credential"],
+    &[b"credentials"],
+    &[b"api", b"key"],
+    &[b"access", b"key"],
+    &[b"account", b"key"],
+    &[b"private", b"key"],
+    &[b"secret", b"key"],
+    &[b"signing", b"key"],
+    &[b"encryption", b"key"],
+    &[b"master", b"key"],
+    &[b"session", b"key"],
+    &[b"auth", b"key"],
+    &[b"client", b"key"],
+    &[b"hmac", b"key"],
+    &[b"webhook", b"key"],
+    &[b"app", b"key"],
+    &[b"secret", b"key", b"base"],
+];
+
+/// The length of the sensitive word that `bytes[..end]` ends with, compared without case.
+fn sensitive_word_len(bytes: &[u8], end: usize) -> Option<usize> {
+    let last = bytes.get(end.checked_sub(1)?)?.to_ascii_lowercase();
+    'words: for parts in SENSITIVE_WORDS {
+        let final_part = parts[parts.len() - 1];
+        if final_part[final_part.len() - 1] != last {
+            continue;
+        }
+        let mut pos = end;
+        for (index, part) in parts.iter().enumerate().rev() {
+            if pos < part.len() || !bytes[pos - part.len()..pos].eq_ignore_ascii_case(part) {
+                continue 'words;
+            }
+            pos -= part.len();
+            if index > 0 && pos > 0 && matches!(bytes[pos - 1], b'_' | b'-') {
+                pos -= 1;
+            }
+        }
+        return Some(end - pos);
+    }
+    None
+}
+
+/// Checks whether `bytes[..end]` ends with a sensitive key, `KEY` in the reference patterns:
+/// either `(?i-u:\b(?:[a-z0-9]+[_.-])*WORD)` or, for camelCase and PascalCase names such as
+/// `dbPassword` or `stripeApiKey`, an ASCII letter or digit followed by `WORD` with its first
+/// letter in upper case. The key, including that letter or digit, starts at or after `floor`.
+/// Returns where the key starts.
+pub(super) fn match_sensitive_key_back(bytes: &[u8], end: usize, floor: usize) -> Option<usize> {
     if end < floor + 3 {
         return None;
     }
-    let last = bytes[end - 1].to_ascii_lowercase();
-    let suffix_len = match last {
-        b't' => match_suffix(bytes, end, b"secret")?,
-        b'n' => match_suffix(bytes, end, b"token")?,
-        b'd' => match_suffix(bytes, end, b"password")
-            .or_else(|| match_suffix(bytes, end, b"passwd"))
-            .or_else(|| match_suffix(bytes, end, b"pwd"))?,
-        b'e' => match_suffix(bytes, end, b"passphrase")?,
-        b'y' => match_suffix(bytes, end, b"api_key")
-            .or_else(|| match_suffix(bytes, end, b"api-key"))
-            .or_else(|| match_suffix(bytes, end, b"apikey"))
-            .or_else(|| match_suffix(bytes, end, b"access_key"))
-            .or_else(|| match_suffix(bytes, end, b"access-key"))
-            .or_else(|| match_suffix(bytes, end, b"accesskey"))
-            .or_else(|| match_suffix(bytes, end, b"account_key"))
-            .or_else(|| match_suffix(bytes, end, b"account-key"))
-            .or_else(|| match_suffix(bytes, end, b"accountkey"))
-            .or_else(|| match_suffix(bytes, end, b"private_key"))
-            .or_else(|| match_suffix(bytes, end, b"private-key"))
-            .or_else(|| match_suffix(bytes, end, b"privatekey"))
-            .or_else(|| match_suffix(bytes, end, b"secret_key"))
-            .or_else(|| match_suffix(bytes, end, b"secret-key"))
-            .or_else(|| match_suffix(bytes, end, b"secretkey"))
-            .or_else(|| match_suffix(bytes, end, b"signing_key"))
-            .or_else(|| match_suffix(bytes, end, b"signing-key"))
-            .or_else(|| match_suffix(bytes, end, b"signingkey"))
-            .or_else(|| match_suffix(bytes, end, b"encryption_key"))
-            .or_else(|| match_suffix(bytes, end, b"encryption-key"))
-            .or_else(|| match_suffix(bytes, end, b"encryptionkey"))
-            .or_else(|| match_suffix(bytes, end, b"master_key"))
-            .or_else(|| match_suffix(bytes, end, b"master-key"))
-            .or_else(|| match_suffix(bytes, end, b"masterkey"))
-            .or_else(|| match_suffix(bytes, end, b"session_key"))
-            .or_else(|| match_suffix(bytes, end, b"session-key"))
-            .or_else(|| match_suffix(bytes, end, b"sessionkey"))
-            .or_else(|| match_suffix(bytes, end, b"auth_key"))
-            .or_else(|| match_suffix(bytes, end, b"auth-key"))
-            .or_else(|| match_suffix(bytes, end, b"authkey"))
-            .or_else(|| match_suffix(bytes, end, b"client_key"))
-            .or_else(|| match_suffix(bytes, end, b"client-key"))
-            .or_else(|| match_suffix(bytes, end, b"clientkey"))
-            .or_else(|| match_suffix(bytes, end, b"hmac_key"))
-            .or_else(|| match_suffix(bytes, end, b"hmac-key"))
-            .or_else(|| match_suffix(bytes, end, b"hmackey"))
-            .or_else(|| match_suffix(bytes, end, b"webhook_key"))
-            .or_else(|| match_suffix(bytes, end, b"webhook-key"))
-            .or_else(|| match_suffix(bytes, end, b"webhookkey"))
-            .or_else(|| match_suffix(bytes, end, b"app_key"))
-            .or_else(|| match_suffix(bytes, end, b"app-key"))
-            .or_else(|| match_suffix(bytes, end, b"appkey"))?,
-        b'l' => match_suffix(bytes, end, b"credential")?,
-        b's' => match_suffix(bytes, end, b"credentials")
-            .or_else(|| match_suffix(bytes, end, b"db_pass"))
-            .or_else(|| match_suffix(bytes, end, b"db-pass"))
-            .or_else(|| match_suffix(bytes, end, b"dbpass"))?,
-        _ => return None,
-    };
-
-    let start = end - suffix_len;
+    let start = end - sensitive_word_len(bytes, end)?;
     if start < floor {
         return None;
     }
@@ -579,13 +636,14 @@ fn match_sensitive_key_back(bytes: &[u8], end: usize, floor: usize) -> Option<us
             best = Some(pos);
         }
     }
+    if best.is_none()
+        && start > floor
+        && bytes[start].is_ascii_uppercase()
+        && bytes[start - 1].is_ascii_alphanumeric()
+    {
+        best = Some(start - 1);
+    }
     best
-}
-
-#[inline]
-fn match_suffix(bytes: &[u8], end: usize, suffix_lower: &[u8]) -> Option<usize> {
-    let len = suffix_lower.len();
-    (end >= len && bytes[end - len..end].eq_ignore_ascii_case(suffix_lower)).then_some(len)
 }
 
 /// Scans `(?:"[^"\n]*"|'[^'\n]*'|[^\s"';]+)` starting at `at`.
@@ -619,4 +677,125 @@ fn scan_assigned_value(text: &str, at: usize) -> Option<usize> {
         }
     }
     (end > at).then_some(end)
+}
+
+/// Whether `byte` may appear in a key written as a string literal or a markup tag name.
+#[inline]
+fn is_key_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-')
+}
+
+/// Calls `each(val_start, val_end)` for the quoted value given with a quoted sensitive key, in the
+/// forms an assignment scanner cannot see: an argument list (`define('DB_PASSWORD', '...')`,
+/// `setenv("API_TOKEN", "...")`), a hash entry (`'password' => '...'`), or an indexed assignment
+/// (`os.environ["API_KEY"] = "..."`, `ENV['SECRET'] ||= '...'`). Equivalent to the reference
+/// pattern `["'][A-Za-z0-9_.-]*KEY["']\s*(?:,|=>|\]\s*(?:\|\|=|:=|=))\s*("[^"\n]*"|'[^'\n]*')`.
+/// Only a quoted value counts, so `getenv("PASSWORD", fallback)` stays readable.
+pub(super) fn each_quoted_key_value(text: &str, mut each: impl FnMut(usize, usize)) {
+    let bytes = text.as_bytes();
+    let mut floor = 0usize;
+    let mut search_from = 0usize;
+    while let Some(offset) = memchr::memchr2(b'"', b'\'', &bytes[search_from..]) {
+        let close = search_from + offset;
+        search_from = close + 1;
+
+        let mut open = close;
+        while open > floor && is_key_byte(bytes[open - 1]) {
+            open -= 1;
+        }
+        if open == close || open == floor || !matches!(bytes[open - 1], b'"' | b'\'') {
+            continue;
+        }
+
+        let mut at = skip_ws_fwd(text, close + 1);
+        match bytes.get(at) {
+            Some(b',') => at += 1,
+            Some(b'=') if bytes.get(at + 1) == Some(&b'>') => at += 2,
+            Some(b']') => {
+                at = skip_ws_fwd(text, at + 1);
+                let rest = &bytes[at..];
+                at += if rest.starts_with(b"||=") {
+                    3
+                } else if rest.starts_with(b":=") {
+                    2
+                } else if rest.starts_with(b"=") {
+                    1
+                } else {
+                    continue;
+                };
+            }
+            _ => continue,
+        }
+        let val_start = skip_ws_fwd(text, at);
+        if !matches!(bytes.get(val_start), Some(b'"' | b'\'')) {
+            continue;
+        }
+        let Some(val_end) = scan_assigned_value(text, val_start) else {
+            continue;
+        };
+        if match_sensitive_key_back(bytes, close, open).is_none() {
+            continue;
+        }
+        each(val_start, val_end);
+        floor = val_end;
+        search_from = val_end;
+    }
+}
+
+/// Calls `each(val_start, val_end)` for the text of a markup element named by a sensitive key, as
+/// in Maven's `<password>...</password>` or `<clientSecret>...</clientSecret>`. Equivalent to the
+/// reference pattern `<[A-Za-z0-9_.-]*KEY>([^<\n]+)</`: the text runs to the next `</` on the line.
+pub(super) fn each_markup_secret(text: &str, mut each: impl FnMut(usize, usize)) {
+    let bytes = text.as_bytes();
+    let mut floor = 0usize;
+    let mut search_from = 0usize;
+    while let Some(offset) = memchr::memchr(b'>', &bytes[search_from..]) {
+        let close = search_from + offset;
+        search_from = close + 1;
+
+        let mut open = close;
+        while open > floor && is_key_byte(bytes[open - 1]) {
+            open -= 1;
+        }
+        if open == close || open == floor || bytes[open - 1] != b'<' {
+            continue;
+        }
+        let val_start = close + 1;
+        let Some(length) = memchr::memchr2(b'<', b'\n', &bytes[val_start..]) else {
+            continue;
+        };
+        let val_end = val_start + length;
+        if length == 0 || bytes[val_end] != b'<' || bytes.get(val_end + 1) != Some(&b'/') {
+            continue;
+        }
+        if match_sensitive_key_back(bytes, close, open).is_none() {
+            continue;
+        }
+        each(val_start, val_end);
+        floor = val_end + 2;
+        search_from = val_end + 2;
+    }
+}
+
+/// `text` with every span `each_span` reports replaced by [`MARK`], borrowed when there is none.
+/// Spans must come in order and must not overlap.
+pub(super) fn replace_spans<'a>(
+    text: &'a str,
+    each_span: impl FnOnce(&str, &mut dyn FnMut(usize, usize)),
+) -> Cow<'a, str> {
+    let mut out: Option<String> = None;
+    let mut copied = 0usize;
+    each_span(text, &mut |start, end| {
+        let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+        buf.push_str(&text[copied..start]);
+        buf.push_str(MARK);
+        copied = end;
+    });
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[copied..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(text),
+    }
 }
