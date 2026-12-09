@@ -4,16 +4,19 @@
 //! following links or waiting on pipes, on several threads.
 
 #[cfg(not(unix))]
+use std::path::PathBuf;
+#[cfg(not(unix))]
 use std::time::SystemTime;
 use std::{
     fs,
     io::{self, Read},
     num::NonZeroUsize,
-    path::{Path, PathBuf},
+    path::Path,
     sync::atomic::{AtomicUsize, Ordering},
     thread,
 };
 
+#[cfg(not(unix))]
 use rustc_hash::FxHashMap;
 #[cfg(unix)]
 use rustc_hash::FxHashSet;
@@ -24,6 +27,49 @@ use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
 
 /// A larger file is listed but not read.
 pub(crate) const MAX_FILE_BYTES: u64 = 256 * 1024;
+
+/// Shared total-bytes read budget across parallel workers so every file up to [`MAX_FILE_BYTES`]
+/// is read in full whenever the repository's readable text fits within the total cap (128 MiB),
+/// while guaranteeing every file at least `guaranteed` bytes if a repository exceeds the cap.
+pub(crate) struct ReadBudget {
+    guaranteed: usize,
+    pool: AtomicUsize,
+}
+
+impl ReadBudget {
+    pub fn new(file_count: usize, total_cap: usize, guaranteed: usize) -> Self {
+        let reserved = file_count.saturating_mul(guaranteed).min(total_cap);
+        Self {
+            guaranteed,
+            pool: AtomicUsize::new(total_cap.saturating_sub(reserved)),
+        }
+    }
+
+    /// Reserves up to `wanted` bytes (clamped to [`MAX_FILE_BYTES`]) for one file.
+    pub fn reserve(&self, wanted: usize) -> usize {
+        let wanted = wanted.min(MAX_FILE_BYTES as usize);
+        let extra = wanted.saturating_sub(self.guaranteed);
+        if extra == 0 {
+            return wanted;
+        }
+        let mut current = self.pool.load(Ordering::Relaxed);
+        loop {
+            let grant = extra.min(current);
+            if grant == 0 {
+                return self.guaranteed;
+            }
+            match self.pool.compare_exchange_weak(
+                current,
+                current - grant,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return self.guaranteed + grant,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
 /// Threads that read and index files at the same time, at most.
 const MAX_THREADS: usize = 16;
 /// Files one thread takes at a time, at most.
@@ -98,6 +144,7 @@ impl FileStamp {
     }
 }
 
+#[cfg(not(unix))]
 #[inline]
 fn is_plain_dir(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
@@ -111,6 +158,7 @@ fn is_plain_dir(metadata: &fs::Metadata) -> bool {
     }
 }
 
+#[cfg(not(unix))]
 #[inline]
 fn is_plain_file(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
@@ -173,10 +221,12 @@ fn open_read_in_checked_folder(path: &Path) -> io::Result<fs::File> {
     Ok(file)
 }
 
+#[cfg(not(unix))]
 pub(crate) fn folder_of(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(folder, _)| folder)
 }
 
+#[cfg(unix)]
 #[inline]
 fn split_path(path: &str) -> (&str, &str) {
     path.rsplit_once('/').unwrap_or(("", path))
@@ -219,7 +269,6 @@ impl RootDir {
                 root: self.fd.as_fd(),
                 stack: Vec::new(),
                 current: String::new(),
-                rel_buf: String::new(),
                 failed: FxHashSet::default(),
             }
         }
@@ -243,8 +292,6 @@ pub(crate) struct DirCursor<'a> {
     stack: Vec<(String, OwnedFd)>,
     #[cfg(unix)]
     current: String,
-    #[cfg(unix)]
-    rel_buf: String,
     #[cfg(unix)]
     failed: FxHashSet<String>,
     #[cfg(not(unix))]
@@ -310,60 +357,32 @@ impl<'a> DirCursor<'a> {
         }
     }
 
+    /// Opens `path` strictly through open directory file descriptors (`O_DIRECTORY | O_NOFOLLOW`
+    /// at every folder component, then `O_NOFOLLOW | O_NONBLOCK` on the leaf file) so no symlink
+    /// swap race (TOCTOU) can escape the project root on Unix.
     #[cfg(unix)]
-    fn open_regular(&mut self, path: &str, reuse_leaf: bool) -> Option<OwnedFd> {
+    fn open_regular(&mut self, path: &str) -> Option<OwnedFd> {
         let (folder, name) = split_path(path);
-        if !reuse_leaf && !folder.is_empty() && folder != self.current {
-            let (parent_folder, leaf) = split_path(folder);
-            self.rel_buf.clear();
-            self.rel_buf.push_str(leaf);
-            self.rel_buf.push('/');
-            self.rel_buf.push_str(name);
-            let parent_fd = if parent_folder.is_empty() {
-                self.root
-            } else {
-                self.enter(parent_folder)?;
-                self.stack
-                    .last()
-                    .map(|(_, fd)| fd.as_fd())
-                    .unwrap_or(self.root)
-            };
-            let leaf_stat = rustix::fs::statat(parent_fd, leaf, AtFlags::SYMLINK_NOFOLLOW).ok()?;
-            if FileType::from_raw_mode(leaf_stat.st_mode as _) != FileType::Directory {
-                return None;
-            }
-            rustix::fs::openat(
-                parent_fd,
-                self.rel_buf.as_str(),
-                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .ok()
-        } else {
-            let dirfd = self.enter(folder)?;
-            rustix::fs::openat(
-                dirfd,
-                name,
-                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .ok()
-        }
+        let dirfd = self.enter(folder)?;
+        rustix::fs::openat(
+            dirfd,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()
     }
 
-    /// Reads up to `limit` bytes of a regular file inside the project into `bytes`.
-    /// When `reuse_leaf` is false for a folder not already open, validates the final folder
-    /// component with `statat` instead of opening and immediately closing a directory descriptor.
+    /// Reads up to `budget.reserve(size)` bytes of a regular file inside the project into `bytes`.
     pub fn read_regular(
         &mut self,
         path: &str,
-        reuse_leaf: bool,
-        limit: usize,
+        budget: &ReadBudget,
         bytes: &mut Vec<u8>,
     ) -> Option<(u64, ReadOutcome)> {
         #[cfg(unix)]
         {
-            let fd = self.open_regular(path, reuse_leaf)?;
+            let fd = self.open_regular(path)?;
             let stat = rustix::fs::fstat(&fd).ok()?;
             if FileType::from_raw_mode(stat.st_mode as _) != FileType::RegularFile {
                 return None;
@@ -372,10 +391,9 @@ impl<'a> DirCursor<'a> {
             if size > MAX_FILE_BYTES {
                 return Some((size, ReadOutcome::Oversized));
             }
-            let wanted = size.min(limit as u64);
-            bytes.clear();
-            bytes.reserve(usize::try_from(wanted).unwrap_or(limit));
-            fs::File::from(fd).take(wanted).read_to_end(bytes).ok()?;
+            let limit = budget.reserve(usize::try_from(size).unwrap_or(MAX_FILE_BYTES as usize));
+            let wanted = usize::try_from(size.min(limit as u64)).unwrap_or(limit);
+            read_known_size(&fs::File::from(fd), wanted, bytes).ok()?;
             let outcome = if memchr::memchr(0, bytes).is_some() {
                 ReadOutcome::Binary
             } else {
@@ -385,7 +403,6 @@ impl<'a> DirCursor<'a> {
         }
         #[cfg(not(unix))]
         {
-            let _ = reuse_leaf;
             if !self.folders.inside(self.root, folder_of(path)) {
                 return None;
             }
@@ -393,6 +410,7 @@ impl<'a> DirCursor<'a> {
             if size > MAX_FILE_BYTES {
                 return Some((size, ReadOutcome::Oversized));
             }
+            let limit = budget.reserve(usize::try_from(size).unwrap_or(MAX_FILE_BYTES as usize));
             let outcome = if read_into(&full, size, limit, bytes).is_some() {
                 ReadOutcome::Text
             } else {
@@ -403,36 +421,12 @@ impl<'a> DirCursor<'a> {
     }
 
     /// Stats a regular file inside the project without opening it, for cache validation.
-    pub fn stat_regular(&mut self, path: &str, reuse_leaf: bool) -> Option<FileStamp> {
+    pub fn stat_regular(&mut self, path: &str) -> Option<FileStamp> {
         #[cfg(unix)]
         {
             let (folder, name) = split_path(path);
-            let stat = if !reuse_leaf && !folder.is_empty() && folder != self.current {
-                let (parent_folder, leaf) = split_path(folder);
-                self.rel_buf.clear();
-                self.rel_buf.push_str(leaf);
-                self.rel_buf.push('/');
-                self.rel_buf.push_str(name);
-                let parent_fd = if parent_folder.is_empty() {
-                    self.root
-                } else {
-                    self.enter(parent_folder)?;
-                    self.stack
-                        .last()
-                        .map(|(_, fd)| fd.as_fd())
-                        .unwrap_or(self.root)
-                };
-                let leaf_stat =
-                    rustix::fs::statat(parent_fd, leaf, AtFlags::SYMLINK_NOFOLLOW).ok()?;
-                if FileType::from_raw_mode(leaf_stat.st_mode as _) != FileType::Directory {
-                    return None;
-                }
-                rustix::fs::statat(parent_fd, self.rel_buf.as_str(), AtFlags::SYMLINK_NOFOLLOW)
-                    .ok()?
-            } else {
-                let dirfd = self.enter(folder)?;
-                rustix::fs::statat(dirfd, name, AtFlags::SYMLINK_NOFOLLOW).ok()?
-            };
+            let dirfd = self.enter(folder)?;
+            let stat = rustix::fs::statat(dirfd, name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
             if FileType::from_raw_mode(stat.st_mode as _) != FileType::RegularFile {
                 return None;
             }
@@ -440,7 +434,6 @@ impl<'a> DirCursor<'a> {
         }
         #[cfg(not(unix))]
         {
-            let _ = reuse_leaf;
             if !self.folders.inside(self.root, folder_of(path)) {
                 return None;
             }
@@ -449,54 +442,118 @@ impl<'a> DirCursor<'a> {
     }
 
     /// Opens, stats, and reads a regular file on a cache miss in one open without re-statting the
-    /// path.
+    /// path, reserving its bytes from `budget` (or using `pre_reserved` if the caller already
+    /// reserved from `budget` for this file). Returns `(stamp, granted_limit, outcome)`.
     pub fn read_regular_stamped(
         &mut self,
         path: &str,
-        reuse_leaf: bool,
-        limit: usize,
+        budget: &ReadBudget,
+        pre_reserved: Option<usize>,
         bytes: &mut Vec<u8>,
-    ) -> Option<(FileStamp, ReadOutcome)> {
+    ) -> Option<(FileStamp, usize, ReadOutcome)> {
         #[cfg(unix)]
         {
-            let fd = self.open_regular(path, reuse_leaf)?;
+            let fd = self.open_regular(path)?;
             let stat = rustix::fs::fstat(&fd).ok()?;
             if FileType::from_raw_mode(stat.st_mode as _) != FileType::RegularFile {
                 return None;
             }
             let stamp = FileStamp::from_unix_stat(&stat)?;
             if stamp.size > MAX_FILE_BYTES {
-                return Some((stamp, ReadOutcome::Oversized));
+                return Some((stamp, 0, ReadOutcome::Oversized));
             }
-            let wanted = stamp.size.min(limit as u64);
-            bytes.clear();
-            bytes.reserve(usize::try_from(wanted).unwrap_or(limit));
-            fs::File::from(fd).take(wanted).read_to_end(bytes).ok()?;
+            let limit = pre_reserved.unwrap_or_else(|| {
+                budget.reserve(usize::try_from(stamp.size).unwrap_or(MAX_FILE_BYTES as usize))
+            });
+            let wanted = usize::try_from(stamp.size.min(limit as u64)).unwrap_or(limit);
+            read_known_size(&fs::File::from(fd), wanted, bytes).ok()?;
             let outcome = if memchr::memchr(0, bytes).is_some() {
                 ReadOutcome::Binary
             } else {
                 ReadOutcome::Text
             };
-            Some((stamp, outcome))
+            Some((stamp, limit, outcome))
         }
         #[cfg(not(unix))]
         {
-            let _ = reuse_leaf;
             if !self.folders.inside(self.root, folder_of(path)) {
                 return None;
             }
             let (full, stamp) = regular_file_stamped(self.root, path)?;
             if stamp.size > MAX_FILE_BYTES {
-                return Some((stamp, ReadOutcome::Oversized));
+                return Some((stamp, 0, ReadOutcome::Oversized));
             }
+            let limit = pre_reserved.unwrap_or_else(|| {
+                budget.reserve(usize::try_from(stamp.size).unwrap_or(MAX_FILE_BYTES as usize))
+            });
             let outcome = if read_into(&full, stamp.size, limit, bytes).is_some() {
                 ReadOutcome::Text
             } else {
                 ReadOutcome::Binary
             };
-            Some((stamp, outcome))
+            Some((stamp, limit, outcome))
         }
     }
+
+    /// Reads a regular file up to [`MAX_FILE_BYTES`] through the same confined directory cursor
+    /// used during indexing, returning its lossy UTF-8 text and byte count. Rejects symlinks,
+    /// pipes/devices, and binary files containing a NUL byte.
+    pub fn reread_text(&mut self, path: &str) -> Option<(String, u64)> {
+        #[cfg(unix)]
+        {
+            let fd = self.open_regular(path)?;
+            let stat = rustix::fs::fstat(&fd).ok()?;
+            if FileType::from_raw_mode(stat.st_mode as _) != FileType::RegularFile {
+                return None;
+            }
+            let size = u64::try_from(stat.st_size).ok()?;
+            let wanted = usize::try_from(size.min(MAX_FILE_BYTES)).unwrap_or(0);
+            let mut bytes = Vec::new();
+            read_known_size(&fs::File::from(fd), wanted, &mut bytes).ok()?;
+            if memchr::memchr(0, &bytes).is_some() {
+                return None;
+            }
+            let read = bytes.len() as u64;
+            Some((String::from_utf8_lossy(&bytes).into_owned(), read))
+        }
+        #[cfg(not(unix))]
+        {
+            if !self.folders.inside(self.root, folder_of(path)) {
+                return None;
+            }
+            let (full, size) = regular_file(self.root, path)?;
+            let mut bytes = Vec::new();
+            read_into(&full, size, MAX_FILE_BYTES as usize, &mut bytes)?;
+            let read = bytes.len() as u64;
+            Some((String::from_utf8_lossy(&bytes).into_owned(), read))
+        }
+    }
+}
+
+/// Reads up to `wanted` bytes of `file` into `bytes`, whose length ends as the number read.
+///
+/// The caller already knows the size from `fstat`, so this reads straight into a buffer of that
+/// size: usually one `read` call per file, where `Read::read_to_end` on a `Take` (which has no
+/// size hint) reads in growing 8 KiB steps and needs two or more. `resize` only zero-fills bytes
+/// past the buffer's previous length, and each worker reuses its buffer, so that cost is small.
+/// A file that shrinks while being read ends early; one that grows is cut at `wanted`.
+#[cfg(unix)]
+fn read_known_size(mut file: &fs::File, wanted: usize, bytes: &mut Vec<u8>) -> io::Result<()> {
+    bytes.resize(wanted, 0);
+    let mut filled = 0;
+    while filled < wanted {
+        match file.read(&mut bytes[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => {
+                bytes.truncate(filled);
+                return Err(error);
+            }
+        }
+    }
+    bytes.truncate(filled);
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -507,13 +564,15 @@ pub(crate) enum ReadOutcome {
 }
 
 /// Which folders of a project really are inside it: folders, and no part of them a link or
-/// junction. A folder swapped for a link would otherwise lead out of the project. Each folder is
-/// checked once, with one look at it rather than at every part of its path.
+/// junction. Used on non-Unix platforms (Unix uses `DirCursor` with `openat(O_DIRECTORY |
+/// O_NOFOLLOW)`).
+#[cfg(not(unix))]
 #[derive(Default)]
 pub(crate) struct Folders {
     known: FxHashMap<String, bool>,
 }
 
+#[cfg(not(unix))]
 impl Folders {
     pub fn inside(&mut self, root: &Path, folder: &str) -> bool {
         if folder.is_empty() {
@@ -542,6 +601,7 @@ pub(crate) fn regular_file_stamped(root: &Path, path: &str) -> Option<(PathBuf, 
 }
 
 /// The full path and size of a regular file, or nothing when it is not one.
+#[cfg(not(unix))]
 pub(crate) fn regular_file(root: &Path, path: &str) -> Option<(PathBuf, u64)> {
     let full = root.join(path);
     let metadata = fs::symlink_metadata(&full).ok()?;
@@ -647,22 +707,10 @@ pub(crate) fn parallel<T: Sync, S, R: Send>(
     parallel_indexed(items, state, |state, _, item| work(state, item))
 }
 
-/// A file of the index read again, in full up to [`MAX_FILE_BYTES`], now that it is shown. The
-/// index keeps no text, and of each file of a large project only a share.
-pub(crate) fn reread(root: &Path, path: &str) -> Option<(String, u64)> {
-    if !Folders::default().inside(root, folder_of(path)) {
-        return None;
-    }
-    let (full, size) = regular_file(root, path)?;
-    let mut bytes = Vec::new();
-    read_into(&full, size, MAX_FILE_BYTES as usize, &mut bytes)?;
-    let read = bytes.len() as u64;
-    Some((String::from_utf8_lossy(&bytes).into_owned(), read))
-}
-
 /// Reads the start of a file of `size` bytes into `bytes`, up to `limit`, reusing its memory.
 /// Caller must have verified parent folders via [`Folders::inside`] and that `full` is a regular
 /// file. Nothing when the file holds a NUL byte, the mark of a binary file.
+#[cfg(not(unix))]
 pub(crate) fn read_into(full: &Path, size: u64, limit: usize, bytes: &mut Vec<u8>) -> Option<()> {
     // Asking for no more than the size it had saves a read that only finds the end.
     let wanted = size.min(limit as u64);

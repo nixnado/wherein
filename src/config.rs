@@ -251,12 +251,9 @@ impl Config {
         self.ignore_regex.iter().any(|regex| regex.is_match(path))
     }
 
-    /// Applies built-in redaction plus any configured `redact_literals`, `redact_regex`, and
-    /// exact-span `allow_redact` exclusions.
-    pub fn redact<'a>(&self, text: &'a str) -> Cow<'a, str> {
-        if !self.has_redact_overrides() {
-            return redact::secrets(text);
-        }
+    /// Collects sorted, merged, non-overlapping `(start, end)` byte spans in `text` that built-in
+    /// rules plus this config would replace with `[redacted]`.
+    fn merged_redaction_spans(&self, text: &str) -> Vec<(usize, usize)> {
         let mut spans: Vec<(usize, usize)> = Vec::new();
         redact::collect_secret_spans(text, &mut spans);
         if let Some(ac) = &self.redact_literals {
@@ -272,7 +269,7 @@ impl Config {
             }
         }
         if spans.is_empty() {
-            return Cow::Borrowed(text);
+            return spans;
         }
 
         // Exact-span allowlist: a candidate redaction `(s, e)` is skipped ONLY when an explicitly
@@ -291,28 +288,125 @@ impl Config {
                         .any(|&(allow_start, allow_end)| allow_start <= start && end <= allow_end)
                 });
                 if spans.is_empty() {
-                    return Cow::Borrowed(text);
+                    return spans;
                 }
             }
         }
 
         spans.sort_unstable_by_key(|&(start, end)| (start, end));
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+        for (start, end) in spans {
+            match merged.last_mut() {
+                Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                _ => merged.push((start, end)),
+            }
+        }
+        merged
+    }
+
+    /// Applies built-in redaction plus any configured `redact_literals`, `redact_regex`, and
+    /// exact-span `allow_redact` exclusions.
+    pub fn redact<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        if !self.has_redact_overrides() {
+            return redact::secrets(text);
+        }
+        let merged = self.merged_redaction_spans(text);
+        if merged.is_empty() {
+            return Cow::Borrowed(text);
+        }
         let mut out = String::with_capacity(text.len());
         let mut copied = 0usize;
-        let mut index = 0usize;
-        while index < spans.len() {
-            let (start, mut end) = spans[index];
-            index += 1;
-            while index < spans.len() && spans[index].0 <= end {
-                end = end.max(spans[index].1);
-                index += 1;
-            }
+        for (start, end) in merged {
             out.push_str(&text[copied..start]);
             out.push_str(redact::MARK);
             copied = end;
         }
         out.push_str(&text[copied..]);
         Cow::Owned(out)
+    }
+
+    /// Like [`Self::redact`], and when any redacted span crosses a newline (such as a multi-line
+    /// PEM private key), also returns a per-line mapping `(orig_start_line, orig_end_line)`
+    /// (1-based inclusive) so excerpt omitted-line markers stay exact to the original file.
+    pub(crate) fn redact_with_line_map<'a>(
+        &self,
+        text: &'a str,
+    ) -> (Cow<'a, str>, Option<Vec<(usize, usize)>>) {
+        let merged = self.merged_redaction_spans(text);
+        if merged.is_empty() {
+            return (Cow::Borrowed(text), None);
+        }
+        let has_multiline = merged
+            .iter()
+            .any(|&(start, end)| memchr::memchr(b'\n', &text.as_bytes()[start..end]).is_some());
+        let mut out = String::with_capacity(text.len());
+        if !has_multiline {
+            let mut copied = 0usize;
+            for (start, end) in merged {
+                out.push_str(&text[copied..start]);
+                out.push_str(redact::MARK);
+                copied = end;
+            }
+            out.push_str(&text[copied..]);
+            return (Cow::Owned(out), None);
+        }
+
+        // Track original 1-based line numbers for every output line as multi-line secrets collapse
+        // into `[redacted]`.
+        let mut line_map: Vec<(usize, usize)> = Vec::new();
+        let mut copied = 0usize;
+        let mut orig_line = 1usize;
+        let mut cur_start = 1usize;
+        let mut cur_has_content = false;
+
+        let push_plain = |slice: &str,
+                          out: &mut String,
+                          line_map: &mut Vec<(usize, usize)>,
+                          orig_line: &mut usize,
+                          cur_start: &mut usize,
+                          cur_has_content: &mut bool| {
+            let mut pos = 0usize;
+            for nl in memchr::memchr_iter(b'\n', slice.as_bytes()) {
+                out.push_str(&slice[pos..=nl]);
+                line_map.push((*cur_start, *orig_line));
+                *orig_line += 1;
+                *cur_start = *orig_line;
+                *cur_has_content = false;
+                pos = nl + 1;
+            }
+            if pos < slice.len() {
+                out.push_str(&slice[pos..]);
+                *cur_has_content = true;
+            }
+        };
+
+        for (start, end) in merged {
+            push_plain(
+                &text[copied..start],
+                &mut out,
+                &mut line_map,
+                &mut orig_line,
+                &mut cur_start,
+                &mut cur_has_content,
+            );
+            let span_newlines = memchr::memchr_iter(b'\n', &text.as_bytes()[start..end]).count();
+            out.push_str(redact::MARK);
+            orig_line += span_newlines;
+            cur_has_content = true;
+            copied = end;
+        }
+        push_plain(
+            &text[copied..],
+            &mut out,
+            &mut line_map,
+            &mut orig_line,
+            &mut cur_start,
+            &mut cur_has_content,
+        );
+        if cur_has_content {
+            line_map.push((cur_start, orig_line));
+        }
+        (Cow::Owned(out), Some(line_map))
     }
 }
 

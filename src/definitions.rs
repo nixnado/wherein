@@ -849,7 +849,7 @@ mod tests {
             }
         }
         // This crate's own source, as a larger real file.
-        let source = include_str!("rank.rs");
+        let source = include_str!("rank/mod.rs");
         let mut found = Vec::new();
         each_definition("rank.rs", source, |start, name| {
             found.push((start, name.to_owned()))

@@ -31,7 +31,8 @@
 //!   folders are neither read nor listed.
 //! - A file is read only if it is a regular file inside the project: never a link, a device or a
 //!   pipe, and never through a folder that leads out of the project.
-//! - A file over 256 KiB, or one with a NUL byte, is listed but not read.
+//! - A file over 256 KiB is listed without reading its contents; a binary file containing a NUL
+//!   byte is skipped (neither listed nor read).
 //! - Values that look like credentials are replaced in everything that is shown ([`redact`]).
 //!
 //! Nothing here sends anything anywhere. The caller decides what to do with the text, and should
@@ -141,6 +142,19 @@ pub struct Ranked {
     pub reason: Option<String>,
 }
 
+/// The ranked files of a project together with how many eligible files were omitted past the
+/// 5,000-file indexing cap.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct RankReport {
+    /// All indexed files ordered best first.
+    pub files: Vec<Ranked>,
+    /// How many eligible project files were skipped because the repository exceeded the 5,000-file
+    /// indexing cap. Zero when every eligible file was indexed.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "is_zero"))]
+    pub omitted_files: usize,
+}
+
 /// What [`gather`] puts together for a model.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
@@ -150,6 +164,13 @@ pub struct Selection {
     attached: Vec<Attached>,
     files: Vec<String>,
     seeds: Vec<Seed>,
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "is_zero"))]
+    omitted_files: usize,
+}
+
+#[cfg(feature = "serde")]
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 impl Selection {
@@ -176,6 +197,12 @@ impl Selection {
     /// The likely places to start, best first. Only an agent's text names them.
     pub fn seeds(&self) -> &[Seed] {
         &self.seeds
+    }
+
+    /// How many eligible project files were skipped because the repository exceeded the 5,000-file
+    /// indexing cap. Zero when every eligible file was indexed.
+    pub fn omitted_files(&self) -> usize {
+        self.omitted_files
     }
 }
 
@@ -249,9 +276,15 @@ pub fn gather_with_config(
     config: &Config,
 ) -> Result<Selection, Error> {
     let root = fs::canonicalize(root).map_err(|_| Error::Root)?;
-    let (query, sources) = index::load_with_config(&root, files, question, config)?;
+    let (query, sources, omitted_files) = index::load_with_config(&root, files, question, config)?;
     Ok(context::build_with_config(
-        &root, &query, &sources, focus, budget, config,
+        &root,
+        &query,
+        &sources,
+        focus,
+        budget,
+        config,
+        omitted_files,
     ))
 }
 
@@ -279,10 +312,22 @@ pub fn rank_with_config(
     focus: &[String],
     config: &Config,
 ) -> Result<Vec<Ranked>, Error> {
+    Ok(rank_report_with_config(root, files, question, focus, config)?.files)
+}
+
+/// Like [`rank_with_config`], returning a [`RankReport`] that also includes how many eligible
+/// project files were omitted past the 5,000-file indexing cap.
+pub fn rank_report_with_config(
+    root: &Path,
+    files: Files,
+    question: &str,
+    focus: &[String],
+    config: &Config,
+) -> Result<RankReport, Error> {
     let root = fs::canonicalize(root).map_err(|_| Error::Root)?;
-    let (query, sources) = index::load_with_config(&root, files, question, config)?;
+    let (query, sources, omitted_files) = index::load_with_config(&root, files, question, config)?;
     let ranking = rank::rank_with_focus(&sources, &query, focus);
-    Ok(ranking
+    let files = ranking
         .order(&sources)
         .into_iter()
         .map(|index| Ranked {
@@ -292,5 +337,9 @@ pub fn rank_with_config(
                 .as_ref()
                 .map(|why| why.describe_with(config)),
         })
-        .collect())
+        .collect();
+    Ok(RankReport {
+        files,
+        omitted_files,
+    })
 }

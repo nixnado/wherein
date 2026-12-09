@@ -1,0 +1,251 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Multi-turn `Workspace` cache validation, focus prioritization, and 5,000-file cap tests.
+
+mod common;
+
+use std::fs;
+
+use common::{git, project};
+use wherein::{Budget, Files};
+
+#[test]
+fn workspace_matches_cold_gather_and_rank_across_multiple_questions() {
+    let directory = project(&[
+        (
+            "src/refund.rs",
+            "pub fn refund_total() -> u32 { round_cents(1) }\n",
+        ),
+        ("src/money.rs", "pub fn round_cents(x: u32) -> u32 { x }\n"),
+        (
+            "src/retry.rs",
+            "pub fn retry_backoff(attempt: u32) -> u64 { 100 << attempt }\n",
+        ),
+        (
+            "docs/guide.md",
+            "# Refunds\nRefunds use tax and retry backoff.\n",
+        ),
+    ]);
+    let root = directory.path();
+    // Include a binary file (NUL byte) and an oversized (>256 KiB) file to verify both cache paths.
+    fs::write(root.join("logo.bin"), b"\x89PNG\r\n\x1a\n\0binary").unwrap();
+    fs::write(root.join("huge.txt"), "a".repeat(300 * 1024)).unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "init"]);
+
+    let mut ws = wherein::Workspace::open(root).unwrap();
+    assert_eq!(ws.cached_files(), 0);
+    for question in [
+        "where are refunds rounded",
+        "how does retry backoff work",
+        "show huge.txt and money.rs",
+    ] {
+        for budget in [Budget::ASK, Budget::AGENT] {
+            let warm = ws.gather(Files::Git, question, budget).unwrap();
+            let cold = wherein::gather(root, Files::Git, question, budget).unwrap();
+            assert_eq!(warm, cold, "gather mismatch for {question:?}");
+        }
+        let warm_rank = ws.rank(Files::Git, question).unwrap();
+        let cold_rank = wherein::rank(root, Files::Git, question).unwrap();
+        assert_eq!(warm_rank, cold_rank, "rank mismatch for {question:?}");
+
+        let listed = wherein::git_files(root).unwrap();
+        assert_eq!(
+            ws.rank(Files::Listed(listed.clone()), question).unwrap(),
+            wherein::rank(root, Files::Listed(listed), question).unwrap()
+        );
+    }
+    assert!(ws.cached_files() >= 6);
+    ws.clear();
+    assert_eq!(ws.cached_files(), 0);
+}
+
+#[test]
+fn workspace_detects_edits_additions_and_deletions_between_turns() {
+    let directory = project(&[
+        ("src/a.rs", "pub fn alpha_calc() -> u32 { 1 }\n"),
+        ("src/b.rs", "pub fn beta_calc() -> u32 { 2 }\n"),
+    ]);
+    let root = directory.path();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "init"]);
+
+    let mut ws = wherein::Workspace::open(root).unwrap();
+    let first = ws.rank(Files::Git, "gamma_calc").unwrap();
+    assert_eq!(
+        first,
+        wherein::rank(root, Files::Git, "gamma_calc").unwrap()
+    );
+    assert!(first.iter().all(|f| f.reason.is_none()));
+
+    // Edit an existing file, add a new untracked file, and delete another file.
+    fs::write(
+        root.join("src/a.rs"),
+        "pub fn alpha_calc() -> u32 { 1 }\npub fn gamma_calc() -> u32 { delta_helper() }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/c.rs"),
+        "pub fn delta_helper() -> u32 { 3 }\n",
+    )
+    .unwrap();
+    fs::remove_file(root.join("src/b.rs")).unwrap();
+
+    let second = ws
+        .gather(Files::Git, "fix gamma_calc", Budget::ASK)
+        .unwrap();
+    let cold = wherein::gather(root, Files::Git, "fix gamma_calc", Budget::ASK).unwrap();
+    assert_eq!(second, cold);
+    assert_eq!(second.attached()[0].path, "src/a.rs");
+    assert!(!second.files().iter().any(|p| p == "src/b.rs"));
+    assert!(second.files().iter().any(|p| p == "src/c.rs"));
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_rejects_folder_swapped_for_symlink_after_caching() {
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("notes.md"), "# Private plans\n").unwrap();
+    let directory = project(&[
+        ("src/lib.rs", "pub fn plans() {}\n"),
+        ("docs/notes.md", "# Public notes\n"),
+    ]);
+    let root = directory.path();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "files"]);
+
+    let mut ws = wherein::Workspace::open(root).unwrap();
+    let before = ws
+        .gather(Files::Git, "show docs/notes.md", Budget::ASK)
+        .unwrap();
+    assert!(before.text().contains("Public notes"));
+
+    // Swap `docs` for a symlink escaping the repository after it was already cached.
+    fs::remove_dir_all(root.join("docs")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), root.join("docs")).unwrap();
+
+    let after = ws
+        .gather(Files::Git, "show docs/notes.md plans", Budget::ASK)
+        .unwrap();
+    assert!(!after.text().contains("Private plans"), "{}", after.text());
+    assert!(
+        after
+            .attached()
+            .iter()
+            .all(|file| file.path != "docs/notes.md")
+    );
+    assert_eq!(
+        after,
+        wherein::gather(root, Files::Git, "show docs/notes.md plans", Budget::ASK).unwrap()
+    );
+}
+
+#[test]
+fn workspace_never_exposes_credentials_and_redacts_new_secrets() {
+    let directory = project(&[("config.toml", "name = \"demo\"\n")]);
+    let root = directory.path();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "init"]);
+
+    let mut ws = wherein::Workspace::open(root).unwrap();
+    let _ = ws
+        .gather(Files::Git, "show config.toml", Budget::ASK)
+        .unwrap();
+
+    // Add a credential file and inject a secret into a tracked file after caching.
+    fs::write(root.join(".env"), "API_KEY=supersecret\n").unwrap();
+    fs::write(
+        root.join("config.toml"),
+        "name = \"demo\"\ntoken = \"ghp_0123456789abcdefghijABCDEFGHIJ012345\"\n",
+    )
+    .unwrap();
+
+    let after = ws
+        .gather(Files::Git, "show config.toml and .env", Budget::ASK)
+        .unwrap();
+    assert!(!after.text().contains(".env"));
+    assert!(!after.text().contains("ghp_0123456789"));
+    assert!(after.text().contains("[redacted]"));
+}
+
+#[test]
+fn focused_paths_and_their_linked_neighbours_rank_first_cold_and_cached() {
+    let directory = project(&[
+        ("a_unrelated.rs", "pub fn unrelated_work() {}\n"),
+        ("b_shared.rs", "pub fn billing_ledger_step() -> u32 { 7 }\n"),
+        (
+            "z_target/mod.rs",
+            "pub fn run() -> u32 { billing_ledger_step() }\n",
+        ),
+    ]);
+    let root = directory.path();
+    let focus = vec!["z_target".to_owned()];
+    let cold_rank = wherein::rank_focused(root, Files::Git, "update behavior", &focus).unwrap();
+    let order: Vec<&str> = cold_rank.iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(order, ["z_target/mod.rs", "b_shared.rs", "a_unrelated.rs"]);
+
+    let cold_sel =
+        wherein::gather_focused(root, Files::Git, "update behavior", &focus, Budget::AGENT)
+            .unwrap();
+    let mut ws = wherein::Workspace::open(root).unwrap();
+    let cached_rank = ws
+        .rank_focused(Files::Git, "update behavior", &focus)
+        .unwrap();
+    let cached_sel = ws
+        .gather_focused(Files::Git, "update behavior", &focus, Budget::AGENT)
+        .unwrap();
+    assert_eq!(cached_rank, cold_rank);
+    assert_eq!(cached_sel, cold_sel);
+}
+
+#[test]
+fn files_beyond_5000_cap_are_reported_honestly() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // 5,200 docs files early in the alphabet + one real source file in `src/` that is 80 KiB
+    // with the target function near byte 70,000 (far past the old ~26 KiB equal-share limit).
+    let mut paths: Vec<String> = (0..5_200).map(|i| format!("docs/page_{i:04}.md")).collect();
+    paths.push("src/refund.rs".to_owned());
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    let mut big_src = String::new();
+    for i in 0..1_200 {
+        big_src.push_str(&format!(
+            "// padding line {i:04} keeping this file well past 26 KiB before the target fn\n"
+        ));
+    }
+    assert!(big_src.len() > 70 * 1024);
+    big_src.push_str("pub fn deep_tail_refund_settlement(cents: i64) -> i64 { cents }\n");
+    fs::write(dir.path().join("src/refund.rs"), &big_src).unwrap();
+
+    let sel = wherein::gather(
+        dir.path(),
+        Files::Listed(paths.clone()),
+        "deep_tail_refund_settlement",
+        Budget::AGENT,
+    )
+    .expect("gather");
+    assert_eq!(sel.omitted_files(), 201);
+    assert!(
+        sel.text()
+            .contains("201 files past the 5,000-file cap were not indexed"),
+        "{}",
+        sel.text()
+    );
+    assert!(
+        sel.seeds()
+            .first()
+            .is_some_and(|s| s.path == "src/refund.rs"),
+        "expected src/refund.rs to beat docs/ and be read past 26 KiB: {:?}",
+        sel.seeds()
+    );
+
+    // Warm Workspace produces the exact same result.
+    let mut ws = wherein::Workspace::open(dir.path()).expect("open");
+    let ws_sel = ws
+        .gather(
+            Files::Listed(paths),
+            "deep_tail_refund_settlement",
+            Budget::AGENT,
+        )
+        .expect("ws gather");
+    assert_eq!(ws_sel, sel);
+}

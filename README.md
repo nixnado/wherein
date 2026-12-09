@@ -14,21 +14,33 @@ dumping unrelated code into the context window, and without trusting the agent o
 blindly.
 
 It is packaged as both a standalone CLI (`wherein`) and a Rust library with no `unsafe` code, so
-it drops into an agent harness, an editor workflow or a shell pipeline. It is developed and tested
-on macOS and Linux (verified on Linux aarch64 via Podman); it builds for Windows, though it has
-not been tested on Windows hardware yet.
+it drops into an agent harness, an editor workflow or a shell pipeline. The test suite runs in CI on
+Linux, macOS, and Windows (`ubuntu-latest`, `macos-latest`, `windows-latest`), and the benchmarks
+below are measured on macOS and Linux (aarch64 via Podman).
 
 ## Safety and honesty first
 
-- **Credential and noise filtering**: Files that commonly hold secrets (`.env`, private keys,
-  `.npmrc`, cloud configs, keychains, `.tfvars`, and more), lock files, minified/compiled
-  artifacts, and common build/dependency folders (`node_modules`, `target`, `.venv`, `dist`,
-  `__pycache__`, `.next`, `.gradle`, etc.) are never read or listed, even if `.gitignore` misses
-  them.
+- **Credential and noise filtering**: Files that commonly hold secrets (`.env`, `*.env`, private
+  keys, `.npmrc`, cloud configs, keychains, `.tfvars`, `*.tfstate*`, service-account JSON like
+  `*-sa.json`, and more), lock files, test snapshots (`.snap`), minified/compiled artifacts, and
+  common build/dependency folders (`node_modules`, `target`, `.venv`, `dist`, `__pycache__`,
+  `.next`, `.gradle`, etc.) are never read or listed, even if `.gitignore` misses them.
 - **Confined file reading**: Only regular files inside the project root are opened: never symlinks
-  or junctions, never devices or pipes, and never through a directory swapped for a link leading
-  outside the project.
-- **Output redaction and prompt hygiene**: 23 redaction rules (PEM private keys, AWS/GitHub/GitLab/OpenAI/Anthropic/Slack/Google/npm/Stripe/PyPI/Hugging Face/SendGrid/Vault/DigitalOcean/Shopify/Postman tokens, JWTs, Slack and Discord webhooks, authorization headers, URL passwords, and sensitive key assignments) replace matches with `[redacted]` across attached excerpts, outlines, and reasons, gated by a single-pass Teddy SIMD `aho-corasick` prefilter so clean files pay no regex compilation cost. ANSI escape codes, control characters, invisible Unicode Tag smuggling (`U+E0000..=U+E007F`), zero-width invisibles, and bidirectional overrides are stripped before redaction, and file boundary fences (`<<<FILE ...>>>`) automatically widen whenever a file contains matching delimiter text so file contents cannot close their own block.
+  or junctions, and never devices or pipes. On Unix (macOS and Linux), parent folders are walked
+  step-by-step via `openat(O_DIRECTORY | O_NOFOLLOW)` so a folder swapped for a symlink cannot lead
+  outside the project. On Windows, parent directory reparse points are checked before opening the
+  file (best-effort without Unix `openat` directory handles, so a concurrent directory swap race is
+  not prevented).
+- **Output redaction and prompt hygiene**: 25 built-in redaction rules (PEM private keys,
+  AWS/GitHub/GitLab/OpenAI/Anthropic/Slack/Google/npm/Stripe/PyPI/Hugging Face/SendGrid/Vault/DigitalOcean/Shopify/Postman/Twilio
+  tokens, JWTs, Slack and Discord webhooks, authorization headers, bare `Bearer` tokens, URL
+  passwords, and code-aware sensitive key assignments including `SECRET_KEY`, `AccountKey`, and
+  `pwd`) replace matches with `[redacted]` across attached excerpts, outlines, and reasons, gated by
+  a single-pass Teddy SIMD `aho-corasick` prefilter so clean files pay no regex compilation cost.
+  ANSI escape codes, control characters, invisible Unicode Tag smuggling (`U+E0000..=U+E007F`),
+  zero-width invisibles, and bidirectional overrides are stripped before redaction, and file
+  boundary fences (`<<<FILE ...>>>`) automatically widen whenever a file contains matching delimiter
+  text so file contents cannot close their own block.
 - **Explainable and grounded**: Every suggested file carries the reason it was selected
   (e.g. `defines round_refund_cents`, `its path matches "refund"`, `mentions "backoff"`). Partial
   files mark omitted spans with their exact line numbers (`[... lines 7-140 not shown ...]`) so a
@@ -40,8 +52,12 @@ not been tested on Windows hardware yet.
 
 ## Install and CLI usage
 
+Install from Git or a local checkout (the crate is not yet published on crates.io):
+
 ```bash
-cargo install wherein
+cargo install --git https://github.com/nixnado/wherein
+# or from a local checkout:
+cargo install --path .
 ```
 
 ```bash
@@ -49,7 +65,8 @@ wherein where are refunds rounded
 ```
 
 Complex multi-line prompts, compiler errors, stack traces, or pasted source code can be passed as
-arguments or piped on `stdin` (up to 64 KiB):
+arguments or piped on `stdin` (retaining up to 64 KiB: the full input, or the first 32 KiB + last
+32 KiB when longer, draining up to 64 MiB in bounded memory):
 
 ```bash
 pbpaste | wherein --agent
@@ -65,16 +82,20 @@ wherein how does the retry backoff work | pbcopy
 
 Options:
 
-- `-C, --root <dir>`: Project directory (default: current directory). Must be inside a Git
-  repository; tracked files are read directly from `.git/index` while Git discovers unignored
-  untracked files in parallel.
+- `-C, --root <dir>`: Project directory (default: current directory). The CLI requires a Git
+  repository (for non-Git folders, use the Rust library with `Files::Listed`); tracked files are
+  read directly from `.git/index` while Git discovers unignored untracked files in parallel.
 - `--config <file>`: Explicit TOML config file for extra path exclusions (`ignore_paths`,
   `ignore_regex`) and custom redaction rules (`redact_literals`, `redact_regex`, `allow_redact`).
-  Never auto-loaded from inside the target repository. See [docs/USAGE.md](docs/USAGE.md) for
-  examples and security rules.
+  Never auto-loaded from inside the target repository. See
+  [docs/USAGE.md](https://github.com/nixnado/wherein/blob/main/docs/USAGE.md) for examples and
+  security rules.
 - `--agent`: Map and up to five likely places to start (with reasons), with no file contents, for
   agents that read files themselves.
-- `--list [<n>]`: Print the top `n` files (default 10) with their scores and reasons.
+- `--list[=<n>]` / `-n, --limit <n>`: Print up to the top `n` matching files (default 10, omitting
+  `0.00`-score non-matches) with their scores and reasons. Bare `--list <n>` treats `1..=100` as
+  the count so queries like `--list 404 error handling` do not swallow HTTP status codes. Warns on
+  `stderr` when a repository exceeds the 5,000-file cap.
 - `--json`: Emit structured JSON instead of text.
 - `-h, --help`, `-V, --version`: Print usage or version.
 
@@ -103,7 +124,7 @@ Add `wherein` to your `Cargo.toml`. Disable default features (`default-features 
 the library without the CLI binary or JSON dependencies; enable `serde` if you want `Serialize` on
 the result types.
 
-```rust,no_run
+```rust
 use std::path::Path;
 
 let root = Path::new(".");
@@ -117,7 +138,6 @@ for file in selection.attached() {
     println!("{} ({:?}, {} bytes)", file.path, file.shown, file.bytes);
 }
 let prompt = format!("{}\n\nWhere are refunds rounded?", selection.text());
-# Ok::<(), wherein::Error>(())
 ```
 
 - Pass `wherein::Files::Git` to overlap reading tracked files from `.git/index` with Git's
@@ -128,14 +148,12 @@ let prompt = format!("{}\n\nWhere are refunds rounded?", selection.text());
   nothing written to disk) so unchanged files are not re-opened while edits, additions, deletions,
   and symlink swaps are detected automatically:
 
-```rust,no_run
+```rust
 use std::path::Path;
 
 let mut ws = wherein::Workspace::open(Path::new("."))?;
 let turn1 = ws.gather(wherein::Files::Git, "where are refunds rounded", wherein::Budget::AGENT)?;
 let turn2 = ws.gather(wherein::Files::Git, "how does retry backoff work", wherein::Budget::AGENT)?;
-# let _ = (turn1, turn2);
-# Ok::<(), wherein::Error>(())
 ```
 
 - `wherein::rank` returns all project files ordered by relevance with their scores and reasons.
@@ -143,8 +161,9 @@ let turn2 = ws.gather(wherein::Files::Git, "how does retry backoff work", wherei
   `wherein::has_link`, and `wherein::redact::secrets` are exported for harnesses that read or
   filter files themselves.
 
-See [docs/USAGE.md](docs/USAGE.md) for the full CLI and Rust library guide (options, JSON schemas,
-exit codes, custom budgets, `focus` paths, `Workspace` sessions, and feature flags).
+See [docs/USAGE.md](https://github.com/nixnado/wherein/blob/main/docs/USAGE.md) for the full CLI
+and Rust library guide (options, JSON schemas, exit codes, custom budgets, `focus` paths,
+`Workspace` sessions, and feature flags).
 
 ## How it works
 
@@ -169,61 +188,91 @@ exit codes, custom budgets, `focus` paths, `Workspace` sessions, and feature fla
 ## Performance
 
 All numbers below are measured using the **default configuration** (no `--config` file; built-in
-filters and 23 redaction rules). Passing an explicit `--config` file adds sub-millisecond startup
+filters and 25 redaction rules). Passing an explicit `--config` file adds sub-millisecond startup
 overhead for parsing and compiling user patterns (plus any regex matching cost on your custom
 rules).
 
-Measured on an Apple M1 Pro (8 cores) with the files in the file system cache. Each time is the
-whole command, process start included, best of 15 runs, for the question "where are refunds rounded
-and how does the retry backoff work". Peak memory is maximum resident set size (`/usr/bin/time -l`).
-ripgrep is shown for scale: it only searches the same files for four words
-(`rg -i -c 'refund|retry|backoff|round'`), while `wherein` also lists the files with Git, finds
-definitions, links files, ranks them, redacts secrets, and builds the text.
+Measured on an Apple M1 Pro (8 cores, `rustc 1.98.1`) with cold process starts and files warm in
+the OS page cache (not cold disk). Each time is the whole command, best of 15 runs (medians are
+also printed by `scripts/bench.py`), for the question
+`"where are refunds rounded and how does the retry backoff work"`. Peak memory is maximum resident
+set size (`/usr/bin/time -l`, reported in MiB). `rg -i -c` (`ripgrep`) is shown only as a
+lower-bound reference for scanning the same files on repos up to 5,000 files, not a like-for-like
+comparison: `rg -c` only counts matching lines for four fixed words
+(`rg -i -c 'refund|retry|backoff|round'`), while `wherein` reads `.git/index`, finds definitions,
+links files, ranks them, redacts secrets, and builds budgeted output.
 
-| Project | Files | Text read | `wherein` | Peak memory | ripgrep |
-|---|---:|---:|---:|---:|---:|
-| A real Rust and TypeScript project | 460 | 13.3 MB | 18.6 ms | 8.7 MB | 13.0 ms |
-| Synthetic, about 10 KB of code a file | 5,000 | 46.9 MB | 55.1 ms | 9.6 MB | 47.5 ms |
-| Synthetic, about 22 KB of dense code a file | 2,000 | 39.6 MB | 36.9 ms | 9.7 MB | 29.3 ms |
+| Project | Files | Text read | `wherein` ASK | `wherein --agent` | Peak memory | `rg -i -c` |
+|---|---:|---:|---:|---:|---:|---:|
+| Synthetic, ~9.8 KB of code a file | 5,000 | 46.9 MiB (49.2 MB) | 54.4 ms | 54.0 ms | 10.0 MiB | 47.1 ms |
+| Synthetic, ~20.7 KB of dense code a file | 2,000 | 39.6 MiB (41.5 MB) | 43.4 ms | 43.8 ms | 15.3 MiB | 28.7 ms |
 
-On a large project most of the time goes to opening files. On this Mac, opening files stops getting
-faster beyond a few threads, at about 10 microseconds a file. File contents are not
-kept, so memory grows with the number of distinct names in the project rather than with its size.
+The synthetic repository generator and benchmark runner are in the repository at
+[`scripts/bench.py`](https://github.com/nixnado/wherein/blob/main/scripts/bench.py)
+(`python3 scripts/bench.py`), and the `Workspace` warm-query benchmark is at
+[`examples/bench_workspace.rs`](https://github.com/nixnado/wherein/blob/main/examples/bench_workspace.rs)
+(`cargo run --release --example bench_workspace -- /tmp/wherein-bench-5k /tmp/wherein-bench-2k-dense`).
 
-For repeated queries in a single process using `wherein::Workspace`, unchanged files are checked
-with `stat` instead of re-opened, and per-file 256-bit bloom filters skip non-matching term and
-definition lookups. On the Apple M1 Pro, follow-up queries drop from ~54 ms cold to ~13.0 ms with
-`Files::Git` (~8.1 ms with `Files::Listed`) on the 5,000-file synthetic repo, and from ~36 ms cold
-to ~11.4 ms with `Files::Git` (~5.6 ms with `Files::Listed`) on the 2,000-file dense repo, while
-producing the exact same output as a cold run.
+Synthetic repos are uniform and flatter the tool compared to messy real-world repositories: on
+large or markdown-heavy real-world repos up to 5,000 files, expect ~70 to 190 ms cold-process
+latency and ~13.5 to 25 MiB peak RSS because memory scales with the number of distinct identifier
+names rather than raw file size (on `synth-2k-dense`, plural matching hits `retries` across 1,001
+files and exercises the full radix-indexed link graph at 15.3 MiB RSS).
 
-On Linux (aarch64 in Podman, `rustc 1.98.1`), where file opens scale more cheaply across cores,
-the full cold CLI finishes the 5,000-file repo in ~28.6 ms (~28.5 ms with `--agent`) and the
-2,000-file dense repo in ~27.3 ms, while a small 24-file repo completes in ~2.4 ms with `--agent`
-(~5.3 ms in default ASK mode).
+For repeated and follow-up queries in a single process using `wherein::Workspace`, unchanged files
+are checked with `stat` instead of re-opened, and per-file 256-bit bloom filters skip non-matching
+term and definition lookups. Measured via `bench_workspace` (best of 15 runs, bit-for-bit identical
+output for both repeated Q1 and a distinct follow-up Q2):
+
+- **macOS (Apple M1 Pro):** `synth-5k` drops from `48.3 ms` cold in-process to `14.2 ms` warm on
+  Q1 and `17.7 ms` on a distinct follow-up Q2 with `Files::Git` (`12.0 ms` with `Files::Listed`);
+  `synth-2k-dense` drops from `37.5 ms` cold to `18.5 ms` on Q1 and `19.2 ms` on Q2 with
+  `Files::Git` (`14.5 ms` with `Files::Listed`).
+- **Linux (aarch64 in Podman, `rustc 1.98.1`):** cold CLI finishes `synth-5k` in `28.5 ms` ASK
+  (`28.2 ms` `--agent`) and `synth-2k-dense` in `41.2 ms` ASK (`41.3 ms` `--agent`), and this
+  39-file repo in `2.6 ms` with `--agent` (`5.5 ms` in ASK mode). Warm `Workspace` queries drop to
+  `7.7 ms` (Q1) / `11.9 ms` (Q2, `11.4 ms` with `Files::Listed`) on `synth-5k`, and `17.1 ms`
+  (Q1) / `15.8 ms` (Q2, `14.3 ms` with `Files::Listed`) on `synth-2k-dense`.
 
 ## How it compares
 
 | Approach | Examples | Strength | Where `wherein` differs |
 |---|---|---|---|
 | Repo packers | `repomix`, `gitingest`, `files-to-prompt` | Pack whole repos into one prompt | Ranks and budgets per question, never dumps unrelated code, redacts secrets, marks omitted line spans |
-| Tree-sitter repo maps / search | `probe`, Aider ports | AST-accurate symbol graphs and code blocks | Pure safe Rust (`#![forbid(unsafe_code)]`), ~1.8 MB binary, zero C grammars or persistent index, built-in symlink/credential/redaction boundary |
+| Tree-sitter repo maps / search | `probe`, Aider ports | AST-accurate symbol graphs and code blocks | Pure safe Rust (`#![forbid(unsafe_code)]`), ~1.9 MiB macOS / ~2.1 MiB Linux binary, zero C grammars or persistent index, built-in symlink/credential/redaction boundary |
 | Vector / semantic indexers | Embedding DBs, RAG tools | Match concepts without shared words | Zero disk index, no model downloads or background daemon, instant freshness on uncommitted edits in tens of milliseconds |
 | Raw text search | `ripgrep` | Fastest exact regex search | Combines path, definition, BM25, and symbol-link ranking into prompt-ready budgeted context with stated reasons |
 
-For measured side-by-side outputs, latency, token counts, and untrusted-repo safety tests against `probe`, `ripgrep`, `repomix`, `gitingest`, and `files-to-prompt`, see [docs/COMPARISON.md](docs/COMPARISON.md).
+For side-by-side outputs, latency, token counts, and untrusted-repo safety tests against `probe`,
+`ripgrep`, `repomix`, `gitingest`, and `files-to-prompt`, see
+[docs/COMPARISON.md](https://github.com/nixnado/wherein/blob/main/docs/COMPARISON.md).
 
 ## Limits
 
 - Definitions come from fast line scanners rather than full AST parsers, so unusual formatting can
   be missed. Ranking is lexical (identifiers and words), not semantic embeddings.
-- Up to 5,000 files are considered per run, files larger than 256 KiB or containing NUL bytes are
-  listed but not read, and at most 128 MiB is read in total.
+- Up to 5,000 files are indexed per run. When a repository has more than 5,000 eligible files,
+  `wherein` prioritizes production source code over tests/configs and docs/fixtures and balances
+  across folder buckets (rather than dropping the end of the alphabet), and reports the exact
+  omitted count in the project map header, `Selection::omitted_files()`, `RankReport::omitted_files`,
+  and a warning on `stderr` in all CLI modes (including `--list`).
+- Files larger than 256 KiB are listed without reading their contents; binary files containing a
+  NUL byte are skipped (neither listed nor read). Every readable file up to 256 KiB is read in full
+  while total bytes read stay within the 128 MiB budget; if a repository exceeds 128 MiB of
+  readable text, remaining files fall back to reading their first 2 KiB.
+- Tracked source packages using plain names (such as rustfmt's `tests/target/`, CPython's
+  `Lib/venv/`, coverage.py's `coverage/`), capitalized folders (`lib/Target/X86/...`), and source
+  files whose names contain words like `password` or `secret` (`src/password_reset.py`) stay
+  visible, while untracked build folders (`target/`, `dist/`, `coverage/`, `venv/`), unmistakable
+  build subtrees (`target/debug/`, `target/release/`, `node_modules/`, `.venv/`, `coverage/lcov.info`),
+  credential extensions (`.pem`, `.key`, `.tfvars`, `.p8`, `*.tfstate*`, `*.env`), dotfiles
+  (`.env`, `.npmrc`, `credentials.json`), service-account JSON (`*-sa.json`), and secret
+  data/config files (`secrets.yaml`, `db_password.txt`) remain blocked.
 
 ## Development
 
-Common development tasks are wrapped in [Makefile](Makefile) (run `make` or `make help` to list
-them):
+Common development tasks are wrapped in [Makefile](https://github.com/nixnado/wherein/blob/main/Makefile)
+(run `make` or `make help` to list them):
 
 ```bash
 make check          # Mega wrapper: lint, test, security, doc, and package checks
@@ -234,6 +283,19 @@ make doc            # Build Rustdoc with warnings as errors
 make package        # Verify crate file list and crates.io publish dry-run
 make run Q="how does secret redaction work" ARGS="--list 5"
 ```
+
+On Windows (no `make`), one PowerShell script runs formatting, Clippy, both test suites, rustdoc,
+the release build, a non-UTF-8/CRLF stdin check, the synthetic and `Workspace` benchmarks, and
+optionally a benchmark of one of your own repositories, then writes
+`windows-diagnostics-report.txt` (environment, Defender and Git settings, timings, peak working set):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\windows_check.ps1 -ExtraRepo C:\path\to\a\repo
+```
+
+It needs Rust, Git and Python 3 on `PATH` (`ripgrep` is optional). For step-by-step instructions
+(installing the tools, copying the project, getting fair timings and sending the report back), see
+[docs/WINDOWS.md](https://github.com/nixnado/wherein/blob/main/docs/WINDOWS.md).
 
 ## Disclaimer
 

@@ -6,14 +6,21 @@
 //! through. The rules favour precision, because redacting ordinary text would make it harder to
 //! read for little gain.
 
+mod scanners;
+
 use std::{
     borrow::Cow,
     sync::{LazyLock, OnceLock},
 };
 
 use aho_corasick::AhoCorasick;
-use memchr::memmem;
 use regex::Regex;
+
+use scanners::{
+    each_bare_bearer, each_sensitive_assignment, may_match_auth_header, may_match_twilio_sk,
+    may_match_url_password, may_match_word_prefix, may_match_xox, redact_bare_bearer,
+    redact_sensitive_assignments,
+};
 
 pub(crate) const MARK: &str = "[redacted]";
 const MARK_KEEP_1: &str = "${1}[redacted]";
@@ -40,7 +47,7 @@ const PATTERNS: &[&str] = &[
     r#"(?i)((?-u:\b)authorization["']?\s*[:=]\s*["']?(?:bearer|basic|token)\s+)[^\s"']+"#,
     // 12: A password in a URL, keeping the user and host.
     r"(?i)((?-u:\b[a-z][a-z0-9+.-]*)://[^\s/:@]+:)[^\s/@]+(@)",
-    // 13..21: Additional high-signal provider tokens and webhook URLs.
+    // 13..22: Additional high-signal provider tokens and webhook URLs.
     r"\bpypi-[A-Za-z0-9_-]{50,}\b",
     r"\bhf_[A-Za-z0-9]{20,}\b",
     r"\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}\b",
@@ -50,9 +57,17 @@ const PATTERNS: &[&str] = &[
     r"\bPMAK-[a-f0-9]{24}-[a-f0-9]{34}\b",
     r"https://hooks\.slack\.com/services/T[A-Z0-9]{8,}/B[A-Z0-9]{8,}/[A-Za-z0-9]{20,}",
     r"https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/[0-9]{17,20}/[A-Za-z0-9_-]{60,}",
-    // 22: A value assigned to a name that ends in a sensitive word, as in an environment dump or
-    // a config file. `max_tokens: 4096` does not end in one, so it is left alone.
-    r#"((?i-u:\b(?:[a-z0-9]+[_.-])*(?:secret|token|password|passwd|passphrase|api[_-]?key|access[_-]?key|private[_-]?key|credentials?))["']?\s*[=:]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s"']+)"#,
+    // 22: Twilio API Key SID (`SK` followed by 32 hex characters).
+    r"\bSK[0-9a-fA-F]{32}\b",
+    // 23: A bare `Bearer <token>` outside an `Authorization:` header. The zero-regex scanner
+    // `each_bare_bearer` also skips all-lowercase English words (e.g. `bearer responsibilities`).
+    r#"(?i)((?-u:\b)bearer[ \t]+)[A-Za-z0-9._~+/=-]{16,}"#,
+    // 24: A value assigned to a name that ends in a sensitive word, as in an environment dump,
+    // connection string, or config file. `max_tokens: 4096` does not end in one, so it is left
+    // alone. The scanner in `each_sensitive_assignment` also skips obvious code syntax (type
+    // annotations, function calls, comparison operators, and inline prose) so ordinary source code
+    // is not mangled.
+    r#"((?i-u:\b(?:[a-z0-9]+[_.-])*(?:secret|token|password|passwd|passphrase|pwd|db[_-]?pass|(?:api|access|account|private|secret|signing|encryption|master|session|auth|client|hmac|webhook|app)[_-]?key|credentials?))["']?\s*[=:]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s"';]+)"#,
 ];
 
 const REPLACEMENTS: &[&str] = &[
@@ -78,12 +93,15 @@ const REPLACEMENTS: &[&str] = &[
     MARK,
     MARK,
     MARK,
+    MARK,
+    MARK_KEEP_1,
     MARK_KEEP_1,
 ];
 
-const FIXED_RULE_COUNT: usize = PATTERNS.len() - 1;
+const FIXED_RULE_COUNT: usize = PATTERNS.len() - 2;
 const AUTH_HEADER_RULE: usize = 11;
 const URL_PASSWORD_RULE: usize = 12;
+const TWILIO_SK_RULE: usize = 22;
 
 /// Each rule compiles on first match of its mandatory literal prefilter so cold CLI runs pay zero
 /// regex compilation cost when clean source files contain no credential-like markers.
@@ -95,9 +113,9 @@ static FIXED_RULES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         .collect()
 });
 
-/// Mandatory case-sensitive literal prefixes for fixed-shape rules (excluding rules 11 and 12,
-/// which have dedicated prefilters). Compiled into one Teddy SIMD `AhoCorasick` automaton so all
-/// 33 provider prefixes are checked in a single pass.
+/// Mandatory case-sensitive literal prefixes for fixed-shape rules (excluding rules 11, 12, and
+/// 22, which have dedicated prefilters). Compiled into one Teddy SIMD `AhoCorasick` automaton so
+/// all 33 provider prefixes are checked in a single pass.
 const PREFILTER_NEEDLES: &[(&[u8], usize)] = &[
     (b"-----BEGIN ", 0),
     (b"AKIA", 1),
@@ -151,8 +169,6 @@ fn candidate_rules(bytes: &[u8]) -> u32 {
     for found in PREFILTER.find_iter(bytes) {
         mask |= 1u32 << PREFILTER_NEEDLES[found.pattern().as_usize()].1;
     }
-    // Refine short prefixes that can appear inside ordinary words (e.g. `task-runner`, `SG.foo`)
-    // so false-positive hits never trigger lazy regex compilation.
     if (mask & (1u32 << 5)) != 0 && !may_match_word_prefix(bytes, b"sk-", 20) {
         mask &= !(1u32 << 5);
     }
@@ -174,157 +190,10 @@ fn candidate_rules(bytes: &[u8]) -> u32 {
     if may_match_url_password(bytes) {
         mask |= 1u32 << URL_PASSWORD_RULE;
     }
+    if may_match_twilio_sk(bytes) {
+        mask |= 1u32 << TWILIO_SK_RULE;
+    }
     mask
-}
-
-/// Necessary prefilter for `\b<prefix><tail>` where `<prefix>` starts with an ASCII word byte and
-/// `<tail>` requires at least `min_tail` ASCII bytes. Avoids compiling the regex on common words
-/// like `task-runner` that merely end in `sk-`.
-fn may_match_word_prefix(bytes: &[u8], prefix: &[u8], min_tail: usize) -> bool {
-    let mut at = 0;
-    while let Some(offset) = memmem::find(&bytes[at..], prefix) {
-        let pos = at + offset;
-        let boundary_ok = pos == 0 || bytes[pos - 1] >= 0x80 || !is_ascii_word_u(bytes[pos - 1]);
-        if boundary_ok && pos + prefix.len() + min_tail <= bytes.len() {
-            return true;
-        }
-        at = pos + 1;
-    }
-    false
-}
-
-/// Necessary prefilter for `\bxox[abprs]-[A-Za-z0-9-]{10,}\b`.
-fn may_match_xox(bytes: &[u8]) -> bool {
-    let mut at = 0;
-    while let Some(offset) = memmem::find(&bytes[at..], b"xox") {
-        let pos = at + offset;
-        let boundary_ok = pos == 0 || bytes[pos - 1] >= 0x80 || !is_ascii_word_u(bytes[pos - 1]);
-        if boundary_ok
-            && pos + 15 <= bytes.len()
-            && matches!(bytes[pos + 3], b'a' | b'b' | b'p' | b'r' | b's')
-            && bytes[pos + 4] == b'-'
-        {
-            return true;
-        }
-        at = pos + 1;
-    }
-    false
-}
-
-/// Necessary prefilter for rule 11 (`authorization["']?\s*[:=]...`).
-fn may_match_auth_header(bytes: &[u8]) -> bool {
-    const NEEDLE: &[u8] = b"authorization";
-    if bytes.len() < NEEDLE.len() + 2 {
-        return false;
-    }
-    let mut at = 0;
-    let end = bytes.len() - NEEDLE.len();
-    while at < end {
-        let Some(offset) = memchr::memchr2(b'a', b'A', &bytes[at..end]) else {
-            return false;
-        };
-        let pos = at + offset;
-        if bytes[pos..pos + NEEDLE.len()].eq_ignore_ascii_case(NEEDLE) {
-            let mut next = pos + NEEDLE.len();
-            if matches!(bytes.get(next), Some(b'"' | b'\'')) {
-                next += 1;
-            }
-            while next < bytes.len() && bytes[next].is_ascii_whitespace() {
-                next += 1;
-            }
-            if matches!(bytes.get(next), Some(b':' | b'=')) {
-                return true;
-            }
-        }
-        at = pos + 1;
-    }
-    false
-}
-
-/// Necessary prefilter for rule 12 (`://[^\s/:@]+:[^\s/@]+@`).
-fn may_match_url_password(bytes: &[u8]) -> bool {
-    let mut at = 0;
-    while let Some(offset) = memmem::find(&bytes[at..], b"://") {
-        let mut cursor = at + offset + 3;
-        let mut saw_colon = false;
-        while cursor < bytes.len() {
-            let b = bytes[cursor];
-            if b == b'/' || b.is_ascii_whitespace() {
-                break;
-            }
-            if b == b'@' && saw_colon {
-                return true;
-            }
-            if b == b':' {
-                saw_colon = true;
-            }
-            cursor += 1;
-        }
-        at += offset + 3;
-    }
-    false
-}
-
-/// Calls `each(val_start, val_end)` for every sensitive-assignment value matching `PATTERNS[last]`,
-/// scanning via SIMD `memchr2(b'=', b':')` without compiling a regex.
-fn each_sensitive_assignment(text: &str, mut each: impl FnMut(usize, usize)) {
-    let bytes = text.as_bytes();
-    let mut floor = 0usize;
-    let mut search_from = 0usize;
-
-    while let Some(offset) = memchr::memchr2(b'=', b':', &bytes[search_from..]) {
-        let sep = search_from + offset;
-        search_from = sep + 1;
-
-        // Walk backward over Unicode/ASCII `\s*` before `=` or `:`.
-        let mut key_end = skip_ws_back(text, sep);
-        if key_end == 0 {
-            continue;
-        }
-        // Optional closing quote `["']?`.
-        if matches!(bytes[key_end - 1], b'"' | b'\'') {
-            key_end -= 1;
-        }
-        // Must end with one of the sensitive suffixes, preceded by `(?:[a-z0-9]+[_.-])*` and an
-        // ASCII word boundary `(?-u:\b)` at a position >= `floor` (matches cannot overlap).
-        if match_sensitive_key_back(bytes, key_end, floor).is_none() {
-            continue;
-        }
-
-        // Walk forward over `\s*` after `=` or `:`.
-        let val_start = skip_ws_fwd(text, sep + 1);
-        if val_start >= bytes.len() {
-            continue;
-        }
-        let Some(val_end) = scan_assigned_value(text, val_start) else {
-            continue;
-        };
-
-        each(val_start, val_end);
-        floor = val_end;
-        search_from = val_end;
-    }
-}
-
-/// Byte-for-byte equivalent of `PATTERNS[last]`:
-/// `((?i-u:\b(?:[a-z0-9]+[_.-])*(?:secret|token|password|passwd|passphrase|api[_-]?key|access[_-]?key|private[_-]?key|credentials?))["']?\s*[=:]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s"']+)`
-/// Scans via SIMD `memchr2(b'=', b':')` without compiling a regex.
-fn redact_sensitive_assignments(text: &str) -> Cow<'_, str> {
-    let mut out: Option<String> = None;
-    let mut copied = 0usize;
-    each_sensitive_assignment(text, |val_start, val_end| {
-        let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
-        buf.push_str(&text[copied..val_start]);
-        buf.push_str(MARK);
-        copied = val_end;
-    });
-    match out {
-        Some(mut buf) => {
-            buf.push_str(&text[copied..]);
-            Cow::Owned(buf)
-        }
-        None => Cow::Borrowed(text),
-    }
 }
 
 /// Collects `(start, end)` byte spans within `text` that built-in redaction rules would replace
@@ -358,154 +227,12 @@ pub(crate) fn collect_secret_spans(text: &str, spans: &mut Vec<(usize, usize)>) 
             }
         }
     }
+    each_bare_bearer(text, |val_start, val_end| {
+        spans.push((val_start, val_end));
+    });
     each_sensitive_assignment(text, |val_start, val_end| {
         spans.push((val_start, val_end));
     });
-}
-
-#[inline]
-fn is_ascii_word_u(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
-}
-
-#[inline]
-fn skip_ws_back(text: &str, mut at: usize) -> usize {
-    let bytes = text.as_bytes();
-    while at > 0 {
-        let b = bytes[at - 1];
-        if b < 0x80 {
-            if b.is_ascii_whitespace() {
-                at -= 1;
-            } else {
-                break;
-            }
-        } else if let Some(ch) = text[..at].chars().next_back()
-            && ch.is_whitespace()
-        {
-            at -= ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    at
-}
-
-#[inline]
-fn skip_ws_fwd(text: &str, mut at: usize) -> usize {
-    let bytes = text.as_bytes();
-    while at < bytes.len() {
-        let b = bytes[at];
-        if b < 0x80 {
-            if b.is_ascii_whitespace() {
-                at += 1;
-            } else {
-                break;
-            }
-        } else if let Some(ch) = text[at..].chars().next()
-            && ch.is_whitespace()
-        {
-            at += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    at
-}
-
-/// Checks whether `bytes[..end]` ends with `(?i-u:\b(?:[a-z0-9]+[_.-])*(?:secret|...))` starting
-/// at or after `floor`. Returns the earliest valid match start `>= floor`.
-fn match_sensitive_key_back(bytes: &[u8], end: usize, floor: usize) -> Option<usize> {
-    if end < floor + 5 {
-        return None;
-    }
-    // Quick dispatch on the last ASCII letter (lowercased) of the key.
-    let last = bytes[end - 1].to_ascii_lowercase();
-    let suffix_len = match last {
-        b't' => match_suffix(bytes, end, b"secret")?,
-        b'n' => match_suffix(bytes, end, b"token")?,
-        b'd' => {
-            match_suffix(bytes, end, b"password").or_else(|| match_suffix(bytes, end, b"passwd"))?
-        }
-        b'e' => match_suffix(bytes, end, b"passphrase")?,
-        b'y' => match_suffix(bytes, end, b"api_key")
-            .or_else(|| match_suffix(bytes, end, b"api-key"))
-            .or_else(|| match_suffix(bytes, end, b"apikey"))
-            .or_else(|| match_suffix(bytes, end, b"access_key"))
-            .or_else(|| match_suffix(bytes, end, b"access-key"))
-            .or_else(|| match_suffix(bytes, end, b"accesskey"))
-            .or_else(|| match_suffix(bytes, end, b"private_key"))
-            .or_else(|| match_suffix(bytes, end, b"private-key"))
-            .or_else(|| match_suffix(bytes, end, b"privatekey"))?,
-        b'l' => match_suffix(bytes, end, b"credential")?,
-        b's' => match_suffix(bytes, end, b"credentials")?,
-        _ => return None,
-    };
-
-    let mut start = end - suffix_len;
-    if start < floor {
-        return None;
-    }
-
-    // Extend left over `(?:[a-z0-9]+[_.-])*` as far as possible within `floor`, remembering the
-    // leftmost position that satisfies the ASCII word boundary `(?-u:\b)`.
-    let mut best = (start == 0 || !is_ascii_word_u(bytes[start - 1])).then_some(start);
-    let mut pos = start;
-    while pos > floor && matches!(bytes[pos - 1], b'_' | b'.' | b'-') {
-        let sep_pos = pos - 1;
-        let mut seg_start = sep_pos;
-        while seg_start > floor && bytes[seg_start - 1].is_ascii_alphanumeric() {
-            seg_start -= 1;
-        }
-        if seg_start == sep_pos {
-            break;
-        }
-        pos = seg_start;
-        if pos == 0 || !is_ascii_word_u(bytes[pos - 1]) {
-            best = Some(pos);
-        }
-    }
-    let _ = &mut start;
-    best
-}
-
-#[inline]
-fn match_suffix(bytes: &[u8], end: usize, suffix_lower: &[u8]) -> Option<usize> {
-    let len = suffix_lower.len();
-    (end >= len && bytes[end - len..end].eq_ignore_ascii_case(suffix_lower)).then_some(len)
-}
-
-/// Scans `(?:"[^"\n]*"|'[^'\n]*'|[^\s"']+)` starting at `at`.
-fn scan_assigned_value(text: &str, at: usize) -> Option<usize> {
-    let bytes = text.as_bytes();
-    let first = *bytes.get(at)?;
-    if first == b'"' || first == b'\'' {
-        let rest = &bytes[at + 1..];
-        if let Some(pos) = memchr::memchr2(first, b'\n', rest)
-            && rest[pos] == first
-        {
-            return Some(at + 1 + pos + 1);
-        }
-        return None;
-    }
-    // `[^\s"']+`
-    let mut end = at;
-    while end < bytes.len() {
-        let b = bytes[end];
-        if b < 0x80 {
-            if b.is_ascii_whitespace() || b == b'"' || b == b'\'' {
-                break;
-            }
-            end += 1;
-        } else if let Some(ch) = text[end..].chars().next() {
-            if ch.is_whitespace() {
-                break;
-            }
-            end += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    (end > at).then_some(end)
 }
 
 /// The text with credential-like values replaced by `[redacted]`. Text without any is returned
@@ -519,6 +246,9 @@ pub fn secrets(text: &str) -> Cow<'_, str> {
         if let Cow::Owned(changed) = rule(index).replace_all(&current, REPLACEMENTS[index]) {
             current = Cow::Owned(changed);
         }
+    }
+    if let Cow::Owned(changed) = redact_bare_bearer(&current) {
+        current = Cow::Owned(changed);
     }
     if let Cow::Owned(changed) = redact_sensitive_assignments(&current) {
         current = Cow::Owned(changed);
@@ -535,7 +265,7 @@ pub fn fixed_shapes() -> &'static [Regex] {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{scanners::each_sensitive_assignment_inner, *};
 
     // These are shaped like real credentials and are not any person's.
     const AWS_ID: &str = "AKIAIOSFODNN7EXAMPLE";
@@ -561,6 +291,7 @@ mod tests {
             "PMAK-0123456789abcdef01234567-0123456789abcdef0123456789abcdef01",
             "https://hooks.slack.com/services/T01234567/B01234567/abcdefghijklmnopqrstuvwx",
             "https://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_-",
+            "SK0123456789abcdef0123456789abcdef",
         ] {
             let text = format!("before {secret} after");
             assert_eq!(secrets(&text), "before [redacted] after", "{secret}");
@@ -570,16 +301,23 @@ mod tests {
             "curl -H 'Authorization: Bearer [redacted]' https://x.test"
         );
         assert_eq!(
+            secrets("headers.insert(\"x-auth\", \"Bearer my_secret_token_123456\")"),
+            "headers.insert(\"x-auth\", \"Bearer [redacted]\")"
+        );
+        assert_eq!(
             secrets("git clone https://user:hunter2@example.test/repo.git"),
             "git clone https://user:[redacted]@example.test/repo.git"
         );
-        // Short or non-matching prefixes must stay untouched.
         for benign in [
             "task-runner-configuration-name",
             "SG.short",
             "hf_short",
             "https://hooks.slack.com/services/example",
             "https://example.com/api/webhooks/123",
+            "ASK0123456789abcdef0123456789abcdef",
+            "the bearer responsibilities are documented here",
+            "format!(\"Bearer {}\", token)",
+            "Bearer <token>",
         ] {
             assert_eq!(secrets(benign), benign, "{benign}");
         }
@@ -588,12 +326,38 @@ mod tests {
     #[test]
     fn values_assigned_to_a_sensitive_name_are_replaced_whatever_the_format() {
         let dump = "HOME=/Users/x\nAWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG\nDB_PASSWORD='p w'\n\
-                    {\"api_key\": \"abc123\", \"user\": \"me\"}\nGITHUB_TOKEN: abc\nsecret = \"x y\"";
+                    {\"api_key\": \"abc123\", \"user\": \"me\"}\nGITHUB_TOKEN: abc\nsecret = \"x y\"\n\
+                    SECRET_KEY = 'django-insecure-abc123xyz'\nSIGNING_KEY = \"my-signing-key\"\n\
+                    JWT_SECRET_KEY = \"jwt-super-secret\"\nENCRYPTION_KEY = \"enc-key-value\"\n\
+                    DB_PASS=supersecret\n\
+                    DefaultEndpointsProtocol=https;AccountName=acct;AccountKey=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+/==;EndpointSuffix=core.windows.net\n\
+                    Server=myServer;Uid=sa;Pwd=SuperSecret123;Encrypt=true";
         assert_eq!(
             secrets(dump),
             "HOME=/Users/x\nAWS_SECRET_ACCESS_KEY=[redacted]\nDB_PASSWORD=[redacted]\n\
-             {\"api_key\": [redacted], \"user\": \"me\"}\nGITHUB_TOKEN: [redacted]\nsecret = [redacted]"
+             {\"api_key\": [redacted], \"user\": \"me\"}\nGITHUB_TOKEN: [redacted]\nsecret = [redacted]\n\
+             SECRET_KEY = [redacted]\nSIGNING_KEY = [redacted]\n\
+             JWT_SECRET_KEY = [redacted]\nENCRYPTION_KEY = [redacted]\n\
+             DB_PASS=[redacted]\n\
+             DefaultEndpointsProtocol=https;AccountName=acct;AccountKey=[redacted];EndpointSuffix=core.windows.net\n\
+             Server=myServer;Uid=sa;Pwd=[redacted];Encrypt=true"
         );
+    }
+
+    #[test]
+    fn ordinary_code_signatures_calls_types_and_prose_are_not_mangled() {
+        for code in [
+            "fn login(user: &str, password: &str) -> Session { Session::new() }",
+            "let token = make_token(user, password);",
+            "pub struct Auth { pub token: String, pub secret: AuthSecret, pub password: Option<String> }",
+            "if password == expected && token != fallback { return Ok(()); }",
+            "let token = req.token;\nlet secret = env::var(\"SECRET\");\nAPI_KEY=$MY_KEY\nlet pwd = current_dir;\nlet pwd = std::env::current_dir();",
+            "/// Whether a path is likely to hold a credential: key and secret folders, files and extensions.",
+            "def verify(password: str, token: bytes) -> bool: return True",
+            "interface Creds { token: string; password: string; secret: boolean; }",
+        ] {
+            assert_eq!(secrets(code), code, "mangled ordinary code: {code}");
+        }
     }
 
     #[test]
@@ -634,7 +398,6 @@ mod tests {
         let redacted = secrets(&long);
         assert!(!redacted.contains(GITHUB) && redacted.contains(MARK));
         assert_eq!(redacted.chars().filter(|c| *c == 'é').count(), 10_000);
-        // A prefix inside a longer word is not a token: `task-...` must not lose its tail.
         let name = "task-runner-configuration-name";
         assert_eq!(secrets(name), name);
     }
@@ -673,6 +436,13 @@ mod tests {
             "private_key",
             "private-key",
             "privatekey",
+            "secret_key",
+            "signing_key",
+            "encryption_key",
+            "account_key",
+            "AccountKey",
+            "pwd",
+            "db_pass",
             "credential",
             "credentials",
             "key",
@@ -713,7 +483,21 @@ mod tests {
                 input.push_str(values[next() % values.len()]);
             }
             let expected = reference.replace_all(&input, MARK_KEEP_1);
-            let actual = redact_sensitive_assignments(&input);
+            let mut out: Option<String> = None;
+            let mut copied = 0usize;
+            each_sensitive_assignment_inner(&input, false, |val_start, val_end| {
+                let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                buf.push_str(&input[copied..val_start]);
+                buf.push_str(MARK);
+                copied = val_end;
+            });
+            let actual = match out {
+                Some(mut buf) => {
+                    buf.push_str(&input[copied..]);
+                    Cow::Owned(buf)
+                }
+                None => Cow::Borrowed(input.as_str()),
+            };
             assert_eq!(actual, expected, "mismatch on {input:?}");
         }
     }
@@ -750,6 +534,7 @@ mod tests {
             "PMAK-0123456789abcdef01234567-0123456789abcdef0123456789abcdef01",
             "https://hooks.slack.com/services/T12345678/B12345678/abcdefghijklmnopqrstuv",
             "https://canary.discord.com/api/webhooks/123456789012345678/0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-",
+            "SK0123456789abcdef0123456789abcdef",
         ];
         assert_eq!(samples.len(), FIXED_RULE_COUNT);
         for (rule_index, sample) in samples.iter().enumerate() {

@@ -60,12 +60,27 @@ fn marker(from: usize, to: usize) -> String {
 
 /// `text` within `room` bytes: whole when it fits, otherwise the parts that hold `terms`.
 /// `truncated` says the text is only the start of a longer file.
+#[cfg(test)]
 pub(crate) fn excerpt(
     text: &str,
     definitions: &[Definition],
     terms: &HashSet<String>,
     room: usize,
     truncated: bool,
+) -> (String, Shown) {
+    excerpt_with_line_map(text, definitions, terms, room, truncated, None)
+}
+
+/// Like [`excerpt`], accepting an optional per-line `(orig_start, orig_end)` 1-based line map so
+/// omitted-line markers and definition alignments stay exact when multi-line secrets (such as PEM
+/// private keys) collapse to `[redacted]`.
+pub(crate) fn excerpt_with_line_map(
+    text: &str,
+    definitions: &[Definition],
+    terms: &HashSet<String>,
+    room: usize,
+    truncated: bool,
+    line_map: Option<&[(usize, usize)]>,
 ) -> (String, Shown) {
     if text.len() <= room && !truncated {
         return (text.to_owned(), Shown::Whole);
@@ -92,12 +107,9 @@ pub(crate) fn excerpt(
                     if !first_byte[usize::from(first)] {
                         return;
                     }
-                    let nlen = crate::rank::normalized_len(raw);
+                    let (prefix_len, add_y) = crate::rank::normalized_stem(raw);
                     for (index, &term) in term_list.iter().enumerate() {
-                        if index < 64
-                            && term.len() == nlen
-                            && raw[..nlen].eq_ignore_ascii_case(term)
-                        {
+                        if index < 64 && crate::rank::stem_eq(raw, prefix_len, add_y, term) {
                             found |= 1u64 << index;
                         }
                     }
@@ -117,7 +129,11 @@ pub(crate) fn excerpt(
         .map(|definition| {
             let mut named = false;
             terms_of(&definition.name, |term| named |= terms.contains(&term));
-            (definition.line.saturating_sub(1), named)
+            let idx = match line_map {
+                Some(map) => map.partition_point(|&(_, end)| end < definition.line),
+                None => definition.line.saturating_sub(1),
+            };
+            (idx, named)
         })
         .filter(|&(line, _)| line < count)
         .collect();
@@ -231,11 +247,21 @@ pub(crate) fn excerpt(
             _ => merged.push(span),
         }
     }
+    let orig_start = |idx: usize| -> usize {
+        line_map
+            .and_then(|map| map.get(idx))
+            .map_or(idx + 1, |&(start, _)| start)
+    };
+    let orig_end = |idx: usize| -> usize {
+        line_map
+            .and_then(|map| map.get(idx))
+            .map_or(idx + 1, |&(_, end)| end)
+    };
     let mut shown = String::new();
     let mut next = 0;
     for span in merged {
         if span.start > next {
-            shown.push_str(&marker(next + 1, span.start));
+            shown.push_str(&marker(orig_start(next), orig_end(span.start - 1)));
         }
         for line in &lines[span.start..span.end] {
             shown.push_str(line);
@@ -246,7 +272,7 @@ pub(crate) fn excerpt(
         next = span.end;
     }
     if next < count {
-        shown.push_str(&marker(next + 1, count));
+        shown.push_str(&marker(orig_start(next), orig_end(count - 1)));
     }
     if truncated {
         shown.push_str("[... the rest of the file was not read ...]\n");

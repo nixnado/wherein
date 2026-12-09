@@ -43,10 +43,10 @@ security: ## Run security checks (SPDX headers, unsafe-forbid, security tests, c
 		head -n 1 "$$f" | grep -q '^// SPDX-License-Identifier: Apache-2.0$$' || { echo "Missing or wrong SPDX header in $$f"; exit 1; }; \
 	done
 	@echo "==> Running security and redaction tests"
-	cargo test --all-features -- redact:: files:: config:: a_crafted_index a_tracked_folder_swapped workspace_rejects_folder workspace_never_exposes_credentials credentials_are_never outlines_and_reasons adversarial_inputs unignored_build file_fences_widen config_security_boundaries cli_config_flag cli_reads_multiline_prompt
+	cargo test --all-features -- redact:: files:: config:: a_crafted_index a_tracked_folder_swapped workspace_rejects_folder workspace_never_exposes_credentials credentials_are_never outlines_and_reasons adversarial_inputs unignored_build file_fences_widen config_security_boundaries cli_config_flag cli_reads_multiline_prompt filename_fence_injection concurrent_folder_symlink_swap password_and_target
 	@if command -v cargo-audit >/dev/null 2>&1; then \
 		echo "==> Running cargo audit"; \
-		cargo audit; \
+		cargo audit && ./scripts/check_audit_ignores.sh; \
 	else \
 		echo "==> Note: cargo-audit not installed (optional: cargo install cargo-audit)"; \
 	fi

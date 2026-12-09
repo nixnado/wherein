@@ -19,12 +19,12 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::{
     Budget, Config, Error, Files, Ranked, Selection, context,
     definitions::each_definition_bytes,
-    files::{MAX_LISTED, project_files_with_config},
+    files::{MAX_LISTED, project_files_with_config_counted, select_bounded},
     git::{self, Listing},
-    index::{Source, extensions, share},
+    index::{Source, extensions, read_budget},
     rank::{self, CacheScratch, CachedScan},
     read::{
-        DirCursor, FileStamp, MAX_FILE_BYTES, ReadOutcome, RootDir, folder_of, parallel_indexed,
+        DirCursor, FileStamp, MAX_FILE_BYTES, ReadBudget, ReadOutcome, RootDir, parallel_indexed,
     },
 };
 
@@ -224,7 +224,7 @@ impl Workspace {
         focus: &[String],
         budget: Budget,
     ) -> Result<Selection, Error> {
-        let (query, sources) = self.load(files, question)?;
+        let (query, sources, omitted_files) = self.load(files, question)?;
         Ok(context::build_with_config(
             &self.root,
             &query,
@@ -232,6 +232,7 @@ impl Workspace {
             focus,
             budget,
             &self.config,
+            omitted_files,
         ))
     }
 
@@ -249,7 +250,7 @@ impl Workspace {
         question: &str,
         focus: &[String],
     ) -> Result<Vec<Ranked>, Error> {
-        let (query, sources) = self.load(files, question)?;
+        let (query, sources, _omitted_files) = self.load(files, question)?;
         let ranking = rank::rank_with_focus(&sources, &query, focus);
         Ok(ranking
             .order(&sources)
@@ -264,30 +265,47 @@ impl Workspace {
             .collect())
     }
 
-    fn load(&mut self, files: Files, question: &str) -> Result<(rank::Query, Vec<Source>), Error> {
+    fn load(
+        &mut self,
+        files: Files,
+        question: &str,
+    ) -> Result<(rank::Query, Vec<Source>, usize), Error> {
         let mut listing = match files {
             Files::Listed(paths) => {
-                let listed = project_files_with_config(paths, &self.config);
-                return Ok(self.load_listed(&listed, question, false));
+                let (listed, omitted) =
+                    project_files_with_config_counted(paths, &self.config, false);
+                let (query, sources) = self.load_listed(&listed, question, false);
+                return Ok((query, sources, omitted));
             }
             Files::Git => match Listing::start_canonical(&self.root)? {
                 Some(listing) => listing,
                 None => {
-                    let listed =
-                        project_files_with_config(git::every_file(&self.root)?, &self.config);
-                    return Ok(self.load_listed(&listed, question, true));
+                    let (listed, omitted) = project_files_with_config_counted(
+                        git::every_file(&self.root)?,
+                        &self.config,
+                        false,
+                    );
+                    let (query, sources) = self.load_listed(&listed, question, true);
+                    return Ok((query, sources, omitted));
                 }
             },
         };
-        let tracked = project_files_with_config(std::mem::take(&mut listing.tracked), &self.config);
+        let (tracked, tracked_omitted) = project_files_with_config_counted(
+            std::mem::take(&mut listing.tracked),
+            &self.config,
+            false,
+        );
         if tracked.is_empty() {
-            let untracked = project_files_with_config(listing.untracked()?, &self.config);
-            return Ok(self.load_listed(&untracked, question, true));
+            let (untracked, omitted) =
+                project_files_with_config_counted(listing.untracked()?, &self.config, true);
+            let (query, sources) = self.load_listed(&untracked, question, true);
+            return Ok((query, sources, omitted));
         }
         let query = rank::Query::new(question, &extensions(&tracked));
-        let limit = share(tracked.len());
-        let (mut sources, updates, removed) = self.index_paths(&tracked, &query, limit);
-        let untracked = project_files_with_config(listing.untracked()?, &self.config);
+        let budget = read_budget(tracked.len());
+        let (mut sources, updates, removed) = self.index_paths(&tracked, &query, &budget);
+        let (untracked, untracked_omitted) =
+            project_files_with_config_counted(listing.untracked()?, &self.config, true);
         let unchanged_set =
             updates.is_empty() && removed.is_empty() && self.entries.len() == tracked.len();
         self.apply_updates(updates, removed);
@@ -296,34 +314,28 @@ impl Workspace {
             if !unchanged_set {
                 self.prune_to(&tracked);
             }
-            return Ok((query, sources));
+            return Ok((query, sources, tracked_omitted));
         }
-        let last = {
-            let mut every: Vec<&str> = tracked
-                .iter()
-                .chain(&untracked)
-                .map(String::as_str)
-                .collect();
-            every.sort_unstable();
-            every.truncate(MAX_LISTED);
-            every.last().map(|&path| path.to_owned())
-        };
-        let kept = |path: &str| last.as_deref().is_some_and(|last| path <= last);
-        let untracked: Vec<String> = untracked.into_iter().filter(|path| kept(path)).collect();
-        sources.retain(|source| kept(&source.path));
-        let (extra, extra_updates, extra_removed) = self.index_paths(&untracked, &query, limit);
+        let mut every: Vec<String> = tracked.iter().chain(&untracked).cloned().collect();
+        every.sort_unstable();
+        every.dedup();
+        let (selected, merged_omitted) = select_bounded(every);
+        let kept_paths: FxHashSet<&str> = selected.iter().map(String::as_str).collect();
+        let untracked: Vec<String> = untracked
+            .into_iter()
+            .filter(|path| kept_paths.contains(path.as_str()))
+            .collect();
+        sources.retain(|source| kept_paths.contains(source.path.as_str()));
+        let (extra, extra_updates, extra_removed) = self.index_paths(&untracked, &query, &budget);
         self.apply_updates(extra_updates, extra_removed);
         sources.extend(extra);
         sources.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        let kept_paths: FxHashSet<&str> = tracked
-            .iter()
-            .filter(|path| kept(path))
-            .chain(&untracked)
-            .map(String::as_str)
-            .collect();
         self.entries
             .retain(|path, _| kept_paths.contains(path.as_str()));
-        Ok((query, sources))
+        let total_omitted = tracked_omitted
+            .saturating_add(untracked_omitted)
+            .saturating_add(merged_omitted);
+        Ok((query, sources, total_omitted))
     }
 
     fn load_listed(
@@ -333,8 +345,8 @@ impl Workspace {
         prune_missing: bool,
     ) -> (rank::Query, Vec<Source>) {
         let query = rank::Query::new(question, &extensions(paths));
-        let limit = share(paths.len());
-        let (sources, updates, removed) = self.index_paths(paths, &query, limit);
+        let budget = read_budget(paths.len());
+        let (sources, updates, removed) = self.index_paths(paths, &query, &budget);
         let unchanged_set =
             updates.is_empty() && removed.is_empty() && self.entries.len() == paths.len();
         self.apply_updates(updates, removed);
@@ -365,7 +377,7 @@ impl Workspace {
         &self,
         paths: &[String],
         query: &rank::Query,
-        limit: usize,
+        budget: &ReadBudget,
     ) -> (Vec<Source>, Vec<(String, CachedFile)>, Vec<String>) {
         enum Outcome {
             Skipped { remove_cached: bool },
@@ -387,30 +399,44 @@ impl Workspace {
                     Vec::<&[u8]>::new(),
                 )
             },
-            |(bytes, scratch, cursor, hit_names), pos, path| {
-                let folder = folder_of(path);
-                let reuse_leaf = paths
-                    .get(pos + 1)
-                    .is_some_and(|next| folder_of(next) == folder);
+            |(bytes, scratch, cursor, hit_names), _pos, path| {
                 // Fast path when cached: stat without opening, verifying folder containment on
-                // every call via `openat(O_DIRECTORY | O_NOFOLLOW)` or `statat(SYMLINK_NOFOLLOW)`.
+                // every call via `openat(O_DIRECTORY | O_NOFOLLOW)` + `statat(SYMLINK_NOFOLLOW)`.
+                let mut pre_reserved = None;
                 if let Some(cached) = entries.get(path) {
-                    let Some(stamp) = cursor.stat_regular(path, reuse_leaf) else {
+                    let Some(stamp) = cursor.stat_regular(path) else {
                         return Outcome::Skipped {
                             remove_cached: true,
                         };
                     };
-                    if cached.is_valid(&stamp, limit) {
-                        return Outcome::Hit(cached.materialize(
-                            path,
-                            query,
-                            &mut scratch.rank,
-                            hit_names,
-                        ));
+                    if cached.stamp.matches(&stamp) {
+                        if stamp.size > MAX_FILE_BYTES {
+                            if cached.is_valid(&stamp, 0) {
+                                return Outcome::Hit(cached.materialize(
+                                    path,
+                                    query,
+                                    &mut scratch.rank,
+                                    hit_names,
+                                ));
+                            }
+                        } else {
+                            let limit = budget.reserve(
+                                usize::try_from(stamp.size).unwrap_or(MAX_FILE_BYTES as usize),
+                            );
+                            if cached.is_valid(&stamp, limit) {
+                                return Outcome::Hit(cached.materialize(
+                                    path,
+                                    query,
+                                    &mut scratch.rank,
+                                    hit_names,
+                                ));
+                            }
+                            pre_reserved = Some(limit);
+                        }
                     }
                 }
                 let Some(cached) =
-                    build_cached_file(cursor, path, reuse_leaf, limit, bytes, scratch)
+                    build_cached_file(cursor, path, budget, pre_reserved, bytes, scratch)
                 else {
                     return Outcome::Skipped {
                         remove_cached: entries.contains_key(path),
@@ -452,12 +478,12 @@ impl Workspace {
 fn build_cached_file(
     cursor: &mut DirCursor<'_>,
     path: &str,
-    reuse_leaf: bool,
-    limit: usize,
+    budget: &ReadBudget,
+    pre_reserved: Option<usize>,
     bytes: &mut Vec<u8>,
     scratch: &mut CacheScratch,
 ) -> Option<CachedFile> {
-    let (stamp, outcome) = cursor.read_regular_stamped(path, reuse_leaf, limit, bytes)?;
+    let (stamp, limit, outcome) = cursor.read_regular_stamped(path, budget, pre_reserved, bytes)?;
     match outcome {
         ReadOutcome::Oversized => Some(CachedFile {
             stamp,

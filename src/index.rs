@@ -4,21 +4,22 @@
 
 use std::{collections::HashSet, path::Path, sync::Arc};
 
+use rustc_hash::FxHashSet;
+
 use crate::{
     Config, Error, Files,
     definitions::each_definition_bytes,
-    files::{MAX_LISTED, project_files_with_config},
+    files::{project_files_with_config_counted, select_bounded},
     git::{self, Listing},
     rank,
-    read::{MAX_FILE_BYTES, ReadOutcome, RootDir, folder_of, parallel_filter_map_indexed},
+    read::{ReadBudget, ReadOutcome, RootDir, parallel_filter_map_indexed},
 };
 
-/// What every file gets of the total, at least, so a large project is indexed across all of its
-/// files and not only the first ones in alphabetical order.
-const MIN_READ_BYTES: usize = 2 * 1024;
-/// What is read of the whole project, at most. The index keeps no text, so this bounds the time
-/// it takes, not the memory.
-const MAX_TOTAL_READ: usize = 128 * 1024 * 1024;
+/// Minimum bytes guaranteed to every file even if a repository exceeds [`MAX_TOTAL_READ`].
+pub(crate) const MIN_READ_BYTES: usize = 2 * 1024;
+/// What is read of the whole project, at most. Every file up to 256 KiB is read in full while
+/// total bytes read stay within this cap.
+pub(crate) const MAX_TOTAL_READ: usize = 128 * 1024 * 1024;
 
 /// What the index keeps of a file. Not its text: ranking needs only counts and names, and the few
 /// files that are shown are read again.
@@ -35,63 +36,72 @@ pub(crate) struct Source {
 }
 
 /// Reads and indexes the `files` of the project at `root` against `question`, on several threads,
-/// applying any additive path exclusions in `config`. `root` is canonical. A file that is not a
-/// regular file inside the project, or holds a NUL byte, is left out.
+/// applying any additive path exclusions in `config`. `root` is canonical. Returns `(query,
+/// sources, omitted_files)` where `omitted_files` is how many eligible files exceeded the
+/// [`MAX_LISTED`] cap.
 pub(crate) fn load_with_config(
     root: &Path,
     files: Files,
     question: &str,
     config: &Config,
-) -> Result<(rank::Query, Vec<Source>), Error> {
+) -> Result<(rank::Query, Vec<Source>, usize), Error> {
     let mut listing = match files {
         Files::Listed(paths) => {
-            return Ok(load_listed(
-                root,
-                &project_files_with_config(paths, config),
-                question,
-            ));
+            let (listed, omitted) = project_files_with_config_counted(paths, config, false);
+            let (query, sources) = load_listed(root, &listed, question);
+            return Ok((query, sources, omitted));
         }
         Files::Git => match Listing::start_canonical(root)? {
             Some(listing) => listing,
             None => {
-                return Ok(load_listed(
-                    root,
-                    &project_files_with_config(git::every_file(root)?, config),
-                    question,
-                ));
+                let (listed, omitted) =
+                    project_files_with_config_counted(git::every_file(root)?, config, false);
+                let (query, sources) = load_listed(root, &listed, question);
+                return Ok((query, sources, omitted));
             }
         },
     };
-    let tracked = project_files_with_config(std::mem::take(&mut listing.tracked), config);
+    let (tracked, tracked_omitted) =
+        project_files_with_config_counted(std::mem::take(&mut listing.tracked), config, false);
     // With nothing tracked, every file is untracked: wait for Git, so the question's file types
     // are known.
     if tracked.is_empty() {
-        let untracked = project_files_with_config(listing.untracked()?, config);
-        return Ok(load_listed(root, &untracked, question));
+        let (untracked, omitted) =
+            project_files_with_config_counted(listing.untracked()?, config, true);
+        let (query, sources) = load_listed(root, &untracked, question);
+        return Ok((query, sources, omitted));
     }
     let query = rank::Query::new(question, &extensions(&tracked));
-    let share = share(tracked.len());
-    let mut sources = index(root, &tracked, &query, share);
-    let untracked = project_files_with_config(listing.untracked()?, config);
+    let budget = read_budget(tracked.len());
+    let mut sources = index(root, &tracked, &query, &budget);
+    let (untracked, untracked_omitted) =
+        project_files_with_config_counted(listing.untracked()?, config, true);
     if untracked.is_empty() {
-        return Ok((query, sources));
+        return Ok((query, sources, tracked_omitted));
     }
-    // The files of both lists, sorted and at most as many as one list may hold.
-    let mut every: Vec<&String> = tracked.iter().chain(&untracked).collect();
+    // The files of both lists, bounded with the same priority + folder-balanced cap.
+    let mut every: Vec<String> = tracked.iter().chain(&untracked).cloned().collect();
     every.sort_unstable();
-    every.truncate(MAX_LISTED);
-    let last = every.last().map(|path| (*path).clone());
-    let kept = |path: &str| last.as_deref().is_some_and(|last| path <= last);
-    let untracked: Vec<String> = untracked.into_iter().filter(|path| kept(path)).collect();
-    sources.retain(|source| kept(&source.path));
-    sources.extend(index(root, &untracked, &query, share));
+    every.dedup();
+    let (selected, merged_omitted) = select_bounded(every);
+    let kept: FxHashSet<&str> = selected.iter().map(String::as_str).collect();
+    let untracked: Vec<String> = untracked
+        .into_iter()
+        .filter(|path| kept.contains(path.as_str()))
+        .collect();
+    sources.retain(|source| kept.contains(source.path.as_str()));
+    sources.extend(index(root, &untracked, &query, &budget));
     sources.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-    Ok((query, sources))
+    let total_omitted = tracked_omitted
+        .saturating_add(untracked_omitted)
+        .saturating_add(merged_omitted);
+    Ok((query, sources, total_omitted))
 }
 
 fn load_listed(root: &Path, paths: &[String], question: &str) -> (rank::Query, Vec<Source>) {
     let query = rank::Query::new(question, &extensions(paths));
-    let sources = index(root, paths, &query, share(paths.len()));
+    let budget = read_budget(paths.len());
+    let sources = index(root, paths, &query, &budget);
     (query, sources)
 }
 
@@ -124,24 +134,21 @@ pub(crate) fn extensions(paths: &[String]) -> HashSet<String> {
     found
 }
 
-/// What may be read of each of `files` files.
-pub(crate) fn share(files: usize) -> usize {
-    (MAX_TOTAL_READ / files.max(1)).clamp(MIN_READ_BYTES, MAX_FILE_BYTES as usize)
+/// Shared read budget for `files` files: reads every file up to 256 KiB in full while total
+/// bytes read stay within [`MAX_TOTAL_READ`], falling back to [`MIN_READ_BYTES`] if exhausted.
+pub(crate) fn read_budget(files: usize) -> ReadBudget {
+    ReadBudget::new(files, MAX_TOTAL_READ, MIN_READ_BYTES)
 }
 
-fn index(root: &Path, paths: &[String], query: &rank::Query, share: usize) -> Vec<Source> {
+fn index(root: &Path, paths: &[String], query: &rank::Query, budget: &ReadBudget) -> Vec<Source> {
     let Some(root_dir) = RootDir::open(root) else {
         return Vec::new();
     };
     parallel_filter_map_indexed(
         paths,
         || (Vec::new(), rank::Scratch::default(), root_dir.cursor()),
-        |(bytes, scratch, cursor), pos, path| {
-            let folder = folder_of(path);
-            let reuse_leaf = paths
-                .get(pos + 1)
-                .is_some_and(|next| folder_of(next) == folder);
-            let (size, outcome) = cursor.read_regular(path, reuse_leaf, share, bytes)?;
+        |(bytes, scratch, cursor), _pos, path| {
+            let (size, outcome) = cursor.read_regular(path, budget, bytes)?;
             if outcome == ReadOutcome::Binary {
                 return None;
             }
