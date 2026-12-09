@@ -1,0 +1,19 @@
+# cargo-audit configuration, read by `cargo audit` (`make security`) and by the CI audit job.
+#
+# Every ignore here is temporary and must be justified. `scripts/check_audit_ignores.sh`
+# fails `make security` and CI once the date below has passed, or as soon as an ignored
+# advisory no longer matches Cargo.lock (the fix landed, so the ignore is stale). To clear
+# the list: run `cargo update -p serde_json`, delete the entries, then delete the date.
+#
+# wherein-ignores-expire: 2026-12-20
+
+[advisories]
+ignore = [
+    # serde_json < 1.0.157. All three are in JSON parsing (`Value`, `RawValue`, `bool` map
+    # keys); wherein only serializes JSON (`to_writer_pretty` in src/main.rs) and never parses
+    # any, so none is reachable. The fixed release is inside the 7-day Cargo publish-age
+    # window until about 2026-12-13.
+    "RUSTSEC-2026-0649",
+    "RUSTSEC-2026-0650",
+    "RUSTSEC-2026-0659",
+]
