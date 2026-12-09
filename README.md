@@ -204,7 +204,7 @@ links files, ranks them, redacts secrets, and builds budgeted output.
 
 | Project | Files | Text read | `wherein` ASK | `wherein --agent` | Peak memory | `rg -i -c` |
 |---|---:|---:|---:|---:|---:|---:|
-| Synthetic, ~9.8 KB of code a file | 5,000 | 46.9 MiB (49.2 MB) | 54.4 ms | 54.0 ms | 10.0 MiB | 47.1 ms |
+| Synthetic, ~9.8 KB of code a file | 5,000 | 46.9 MiB (49.2 MB) | 54.4 ms | 54.0 ms | 9.9 MiB | 47.1 ms |
 | Synthetic, ~20.7 KB of dense code a file | 2,000 | 39.6 MiB (41.5 MB) | 43.4 ms | 43.8 ms | 15.3 MiB | 28.7 ms |
 
 The synthetic repository generator and benchmark runner are in the repository at
@@ -225,13 +225,13 @@ term and definition lookups. Measured via `bench_workspace` (best of 15 runs, bi
 output for both repeated Q1 and a distinct follow-up Q2):
 
 - **macOS (Apple M1 Pro):** `synth-5k` drops from `48.3 ms` cold in-process to `14.2 ms` warm on
-  Q1 and `17.7 ms` on a distinct follow-up Q2 with `Files::Git` (`12.0 ms` with `Files::Listed`);
-  `synth-2k-dense` drops from `37.5 ms` cold to `18.5 ms` on Q1 and `19.2 ms` on Q2 with
-  `Files::Git` (`14.5 ms` with `Files::Listed`).
+  Q1 and `17.4 ms` on a distinct follow-up Q2 with `Files::Git` (`11.5 ms` with `Files::Listed`);
+  `synth-2k-dense` drops from `37.5 ms` cold to `16.6 ms` on Q1 and `17.8 ms` on Q2 with
+  `Files::Git` (`12.7 ms` with `Files::Listed`).
 - **Linux (aarch64 in Podman, `rustc 1.98.1`):** cold CLI finishes `synth-5k` in `28.5 ms` ASK
-  (`28.2 ms` `--agent`) and `synth-2k-dense` in `41.2 ms` ASK (`41.3 ms` `--agent`), and this
-  39-file repo in `2.6 ms` with `--agent` (`5.5 ms` in ASK mode). Warm `Workspace` queries drop to
-  `7.7 ms` (Q1) / `11.9 ms` (Q2, `11.4 ms` with `Files::Listed`) on `synth-5k`, and `17.1 ms`
+  (`28.2 ms` `--agent`) and `synth-2k-dense` in `35.8 ms` ASK (`37.2 ms` `--agent`), and this
+  42-file repo in `2.6 ms` with `--agent` (`5.5 ms` in ASK mode). Warm `Workspace` queries drop to
+  `7.4 ms` (Q1) / `11.9 ms` (Q2, `9.8 ms` with `Files::Listed`) on `synth-5k`, and `15.0 ms`
   (Q1) / `15.8 ms` (Q2, `14.3 ms` with `Files::Listed`) on `synth-2k-dense`.
 
 ## How it compares
@@ -239,7 +239,7 @@ output for both repeated Q1 and a distinct follow-up Q2):
 | Approach | Examples | Strength | Where `wherein` differs |
 |---|---|---|---|
 | Repo packers | `repomix`, `gitingest`, `files-to-prompt` | Pack whole repos into one prompt | Ranks and budgets per question, never dumps unrelated code, redacts secrets, marks omitted line spans |
-| Tree-sitter repo maps / search | `probe`, Aider ports | AST-accurate symbol graphs and code blocks | Pure safe Rust (`#![forbid(unsafe_code)]`), ~1.9 MiB macOS / ~2.1 MiB Linux binary, zero C grammars or persistent index, built-in symlink/credential/redaction boundary |
+| Tree-sitter repo maps / search | `probe`, Aider ports | AST-accurate symbol graphs and code blocks | Pure safe Rust (`#![forbid(unsafe_code)]`), ~2.0 MiB macOS / ~2.1 MiB Linux binary, zero C grammars or persistent index, built-in symlink/credential/redaction boundary |
 | Vector / semantic indexers | Embedding DBs, RAG tools | Match concepts without shared words | Zero disk index, no model downloads or background daemon, instant freshness on uncommitted edits in tens of milliseconds |
 | Raw text search | `ripgrep` | Fastest exact regex search | Combines path, definition, BM25, and symbol-link ranking into prompt-ready budgeted context with stated reasons |
 

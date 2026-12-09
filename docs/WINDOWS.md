@@ -12,13 +12,33 @@ You do not need to know Rust. Plan for about 30 minutes the first time, mostly i
 The project can say it supports Windows once all of these are true:
 
 1. **It builds and every test passes on Windows.** GitHub's CI already does this on every push
-   (`windows-latest`), and the script below does it on your own computer.
+   (`windows-latest`). The script below does it on your own computer, and the **Windows
+   benchmark** workflow does it on a GitHub machine (see the next section).
 2. **The security tests pass on Windows.** They are part of the test run. They include checks that
    `wherein` never reads through links or junctions out of the project.
 3. **There are measured Windows numbers.** The script measures speed and memory on test projects it
    creates, and on a real project of yours if you name one.
 
 The script covers all three. Your report is what turns point 3 into published numbers.
+
+## No Windows computer at hand? Run it on GitHub
+
+GitHub can run the same script on one of its own Windows machines:
+
+1. Push the code to GitHub.
+2. Open the repository on github.com and click **Actions**.
+3. Choose **Windows benchmark** in the list on the left.
+4. Click **Run workflow**, keep the suggested values, and click the green **Run workflow** button.
+5. Wait about 20 minutes. Open the finished run: the whole report is shown on its summary page, and
+   the file `windows-diagnostics-report` can be downloaded under **Artifacts**.
+
+By default it also measures a fixed version of ripgrep's source code as the real project, so runs
+can be compared with each other.
+
+This proves that the build, the tests and the security checks pass on Windows, and it gives
+numbers for an x86 Windows machine. GitHub's machines are shared, though, and their speed changes
+from run to run. So publish speed numbers measured on a real computer (the steps below), and use
+the GitHub run as a check that Windows works and to spot big changes.
 
 ## Step 1: Install the tools (one time only)
 

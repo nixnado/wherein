@@ -1,0 +1,89 @@
+name: Windows benchmark
+
+# Started by hand from the Actions tab ("Run workflow"). Runs scripts/windows_check.ps1 on a
+# GitHub-hosted Windows machine: build, lint, every test, then the benchmarks, and uploads
+# windows-diagnostics-report.txt. Cloud machines vary in speed from run to run, so the numbers
+# prove Windows support and show trends; publish numbers measured on real hardware
+# (docs/WINDOWS.md).
+on:
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: Benchmark runs per measurement
+        type: number
+        default: 15
+      extra_repo:
+        description: Real Git repository to benchmark as well (leave empty to skip)
+        type: string
+        default: https://github.com/BurntSushi/ripgrep
+      extra_ref:
+        description: Tag or branch of that repository, fixed so runs stay comparable
+        type: string
+        default: "14.1.1"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows-bench:
+    name: Windows diagnostics and benchmark
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install ripgrep (optional comparison)
+        continue-on-error: true
+        shell: powershell
+        run: choco install ripgrep -y --no-progress
+
+      # Inputs are passed through environment variables, never pasted into the script text.
+      - name: Clone the extra repository
+        if: inputs.extra_repo != ''
+        shell: powershell
+        env:
+          EXTRA_REPO: ${{ inputs.extra_repo }}
+          EXTRA_REF: ${{ inputs.extra_ref }}
+        run: git clone --quiet --depth 1 --branch "$env:EXTRA_REF" "$env:EXTRA_REPO" "$env:RUNNER_TEMP\extra-repo"
+
+      - name: Run windows_check.ps1
+        shell: powershell
+        env:
+          RUNS: ${{ inputs.runs }}
+          HAS_EXTRA: ${{ inputs.extra_repo != '' }}
+        run: |
+          $arguments = @("-ExecutionPolicy", "Bypass", "-File", "scripts\windows_check.ps1", "-Runs", "$env:RUNS")
+          if ($env:HAS_EXTRA -eq "true") { $arguments += @("-ExtraRepo", "$env:RUNNER_TEMP\extra-repo") }
+          powershell @arguments
+          exit $LASTEXITCODE
+
+      - name: Show the report in the run summary
+        if: always()
+        shell: powershell
+        run: |
+          if (Test-Path windows-diagnostics-report.txt) {
+            $fence = '```'
+            @("## Windows diagnostics report", "", "${fence}text") + (Get-Content windows-diagnostics-report.txt) + @($fence) |
+              Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          }
+
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-diagnostics-report
+          path: windows-diagnostics-report.txt
+          if-no-files-found: warn
+          retention-days: 30
