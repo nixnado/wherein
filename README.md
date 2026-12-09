@@ -58,11 +58,14 @@ below are measured on macOS, Linux (aarch64 via Podman), and Windows (`windows-l
 
 ## Install and CLI usage
 
-Install from Git or a local checkout (the crate is not yet published on crates.io):
+```bash
+cargo install wherein
+```
+
+Or install directly from Git or a local checkout:
 
 ```bash
 cargo install --git https://github.com/nixnado/wherein
-# or from a local checkout:
 cargo install --path .
 ```
 
