@@ -621,3 +621,84 @@ fn windows_ntfs_junction_escape_crlf_and_backslash_paths() {
         .is_empty()
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_leaf_reparse_point_and_symlink_are_never_read() {
+    use std::process::Command;
+
+    let outside = tempfile::tempdir().unwrap();
+    let canary = "WINDOWS_LEAF_LINK_CANARY_887766";
+    let outside_file = outside.path().join("secret.rs");
+    fs::write(
+        &outside_file,
+        format!("pub fn round_refund_cents() -> &'static str {{ \"{canary}\" }}\n"),
+    )
+    .unwrap();
+
+    let dir = project(&[(
+        "src/refund.rs",
+        "pub fn round_refund_cents() -> &'static str { \"INSIDE\" }\n",
+    )]);
+    let root = dir.path();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "init"]);
+
+    let mut ws = wherein::Workspace::open(root).unwrap();
+    let initial = ws
+        .gather(Files::Git, "round_refund_cents", Budget::ASK)
+        .unwrap();
+    assert!(initial.text().contains("INSIDE"), "{}", initial.text());
+
+    // Replace the leaf file with an NTFS junction (works without admin privileges) and verify
+    // single-open handle inspection rejects the reparse point on both cold gather and Workspace.
+    fs::remove_file(root.join("src/refund.rs")).unwrap();
+    let status = Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            root.join("src/refund.rs").to_str().unwrap(),
+            outside.path().to_str().unwrap(),
+        ])
+        .status()
+        .expect("mklink /J");
+    assert!(status.success(), "mklink /J on leaf failed");
+
+    let cold_junction =
+        wherein::gather(root, Files::Git, "round_refund_cents", Budget::ASK).unwrap();
+    assert!(
+        !cold_junction.text().contains(canary),
+        "cold gather read leaf junction: {}",
+        cold_junction.text()
+    );
+    let ws_junction = ws
+        .gather(Files::Git, "round_refund_cents", Budget::ASK)
+        .unwrap();
+    assert!(
+        !ws_junction.text().contains(canary),
+        "Workspace read leaf junction: {}",
+        ws_junction.text()
+    );
+
+    // Also test a file symlink at the leaf when the host permits creating symlinks (e.g. CI
+    // runners and Developer Mode).
+    fs::remove_dir(root.join("src/refund.rs")).unwrap();
+    if std::os::windows::fs::symlink_file(&outside_file, root.join("src/refund.rs")).is_ok() {
+        let cold_link =
+            wherein::gather(root, Files::Git, "round_refund_cents", Budget::ASK).unwrap();
+        assert!(
+            !cold_link.text().contains(canary),
+            "cold gather leaked through leaf file symlink: {}",
+            cold_link.text()
+        );
+        let ws_link = ws
+            .gather(Files::Git, "round_refund_cents", Budget::ASK)
+            .unwrap();
+        assert!(
+            !ws_link.text().contains(canary),
+            "Workspace leaked through leaf file symlink: {}",
+            ws_link.text()
+        );
+    }
+}

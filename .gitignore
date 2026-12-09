@@ -1,3 +1,4 @@
 /target
 /windows-diagnostics-report.txt
+/wherein-trace.etl
 __pycache__/

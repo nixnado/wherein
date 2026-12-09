@@ -20,6 +20,10 @@ on:
         description: Tag or branch of that repository, fixed so runs stay comparable
         type: string
         default: "14.1.1"
+      trace:
+        description: Capture a WPR ETW trace (CPU + FileIO, Windows perf+strace equivalent) and upload wherein-trace.etl
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -65,9 +69,11 @@ jobs:
         env:
           RUNS: ${{ inputs.runs }}
           HAS_EXTRA: ${{ inputs.extra_repo != '' }}
+          TRACE: ${{ inputs.trace }}
         run: |
           $arguments = @("-ExecutionPolicy", "Bypass", "-File", "scripts\windows_check.ps1", "-Runs", "$env:RUNS")
           if ($env:HAS_EXTRA -eq "true") { $arguments += @("-ExtraRepo", "$env:RUNNER_TEMP\extra-repo") }
+          if ($env:TRACE -eq "true") { $arguments += @("-Trace") }
           powershell @arguments
           exit $LASTEXITCODE
 
@@ -89,3 +95,12 @@ jobs:
           path: windows-diagnostics-report.txt
           if-no-files-found: warn
           retention-days: 30
+
+      - name: Upload ETW trace (when requested)
+        if: always() && inputs.trace
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: wherein-windows-etw-trace
+          path: wherein-trace.etl
+          if-no-files-found: warn
+          retention-days: 14

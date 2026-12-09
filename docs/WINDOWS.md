@@ -146,8 +146,10 @@ powershell -ExecutionPolicy Bypass -File scripts\windows_check.ps1 -ExtraRepo C:
 ```
 
 **Optional: run PowerShell as administrator** (right-click PowerShell > "Run as administrator").
-Then the report can also say whether Defender skips the project folder. Everything else works
-without it.
+Then the report can also say whether Defender skips the project folder, and you can pass
+`-Trace` to capture a Windows Performance Recorder (WPR) ETW trace (`wherein-trace.etl`, CPU +
+FileIO — the Windows equivalent of `perf` + `strace`) around the 5,000-file benchmark. Everything
+else works without it.
 
 The first run takes 10 to 20 minutes, because it compiles everything. You will see each step
 scroll past. At the end it says:
@@ -190,9 +192,10 @@ From the report, the following get done:
 | What you see | What to do |
 |---|---|
 | `cargo`, `git` or `py` "is not recognized" | Close PowerShell and open a new one. If it still fails, run that tool's install line from Step 1 again. |
-| `linker 'link.exe' not found` | The Build Tools are missing or incomplete. Run the first install line of Step 1 again, then open a new PowerShell. |
+| `linker 'link.exe' not found` | The script tries to load `vcvars64.bat` automatically. If it still fails, install Visual Studio Build Tools with the C++ workload (Step 1), then open a new PowerShell. |
+| `An Application Control policy has blocked this file (os error 4551)` | Windows Smart App Control is **On** and blocks freshly compiled Cargo build scripts (`build_script_build.exe`) and binaries. Either use the **Windows benchmark** GitHub workflow (no local change needed) or disable Smart App Control if you intend to compile Rust on this PC. |
 | `running scripts is disabled on this system` | Use the full line from Step 4, including `-ExecutionPolicy Bypass`. |
-| `python: NOT FOUND` in the report | Install Python (Step 1), or turn off the Microsoft Store "python" shortcut: Settings > Apps > Advanced app settings > App execution aliases. |
+| `python: not installed` in the report | Optional: the script falls back to its built-in PowerShell generator and benchmark runner. Install Python (Step 1) if you want `scripts/bench.py` directly. |
 | `requires rustc 1.98` | Run `rustup update`. |
 | Errors about long file names | Move the project to a short folder such as `C:\src\wherein`. |
 | Very slow speed numbers | Check the charger and power mode (Step 3), then run the script again and send both reports. |

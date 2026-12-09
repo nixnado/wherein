@@ -10,12 +10,16 @@
     repository) and run from any folder:
         powershell -ExecutionPolicy Bypass -File scripts\windows_check.ps1
 
-    Requirements on PATH: Rust (cargo, rustc), Git and Python 3. ripgrep (rg) is optional.
+    Requirements on PATH: Rust (cargo, rustc) and Git. Python 3 and ripgrep (rg) are optional
+    (without Python 3, the script uses its built-in PowerShell generator and benchmark runner).
 
     Optional parameters:
         -Runs 15                Number of benchmark iterations (default: 15)
         -ExtraRepo C:\path      Optional real Git repository on your Windows machine to benchmark
         -ReportPath <file>      Output report file (default: windows-diagnostics-report.txt)
+        -Trace                  Capture a Windows Performance Recorder (WPR) ETW trace
+                                (CPU + FileIO, the Windows equivalent of perf + strace) around
+                                the synth-5k run. Requires an Administrator PowerShell prompt.
 
     Share the generated `windows-diagnostics-report.txt` back to update docs and tune Windows
     performance/confinement.
@@ -24,7 +28,8 @@
 param(
     [int]$Runs = 15,
     [string]$ExtraRepo = "",
-    [string]$ReportPath = "windows-diagnostics-report.txt"
+    [string]$ReportPath = "windows-diagnostics-report.txt",
+    [switch]$Trace
 )
 
 # "Continue", not "Stop": Windows PowerShell 5.1 turns every stderr line of a native command
@@ -97,6 +102,168 @@ function Find-Python {
     return $null
 }
 
+function Import-MsvcEnv {
+    if (Get-Command link.exe -ErrorAction SilentlyContinue) {
+        return "already on PATH"
+    }
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+    $installPaths = @()
+    if (Test-Path $vswhere) {
+        try {
+            $found = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null
+            if ($found) { $installPaths += $found.Trim() }
+        } catch {}
+    }
+    foreach ($base in @(
+        "C:\Program Files\Microsoft Visual Studio\2022",
+        "C:\Program Files (x86)\Microsoft Visual Studio\2022",
+        "C:\Program Files\Microsoft Visual Studio\2019",
+        "C:\Program Files (x86)\Microsoft Visual Studio\2019"
+    )) {
+        if (Test-Path $base) {
+            Get-ChildItem $base -Directory -ErrorAction SilentlyContinue | ForEach-Object { $installPaths += $_.FullName }
+        }
+    }
+    foreach ($dir in ($installPaths | Select-Object -Unique)) {
+        $vcvars = Join-Path $dir "VC\Auxiliary\Build\vcvars64.bat"
+        if (-not (Test-Path $vcvars)) { continue }
+        $dump = cmd /c "`"$vcvars`" >nul 2>&1 && set" 2>$null
+        if ($LASTEXITCODE -eq 0 -and $dump) {
+            foreach ($line in $dump) {
+                $eq = $line.IndexOf('=')
+                if ($eq -gt 0) {
+                    $name = $line.Substring(0, $eq)
+                    $val = $line.Substring($eq + 1)
+                    [System.Environment]::SetEnvironmentVariable($name, $val, "Process")
+                }
+            }
+            if (Get-Command link.exe -ErrorAction SilentlyContinue) {
+                return "loaded from $vcvars"
+            }
+        }
+    }
+    return "not found on PATH"
+}
+
+function Invoke-GitBench([string]$Cwd, [string[]]$GitArgs) {
+    & git -C $Cwd -c user.name=bench -c user.email=bench@example.com -c init.defaultBranch=main -c core.autocrlf=false @GitArgs *> $null
+    if ($LASTEXITCODE -ne 0) {
+        throw "git $($GitArgs -join ' ') failed in $Cwd (exit $LASTEXITCODE)"
+    }
+}
+
+# Byte-identical PowerShell fallback for scripts/bench.py make_5k / make_2k_dense when Python 3 is absent.
+function Ensure-SyntheticReposPs([string]$Dir5k, [string]$Dir2k) {
+    $enc = [System.Text.UTF8Encoding]::new($false)
+    if (-not (Test-Path (Join-Path $Dir5k ".git"))) {
+        New-Item -ItemType Directory -Force $Dir5k | Out-Null
+        Invoke-GitBench $Dir5k @("init", "-q")
+        for ($i = 0; $i -lt 5000; $i++) {
+            $folder = Join-Path $Dir5k ("pkg_{0:D3}" -f [int][math]::Floor($i / 50))
+            [System.IO.Directory]::CreateDirectory($folder) | Out-Null
+            $sb = [System.Text.StringBuilder]::new(10240)
+            [void]$sb.Append("// Module $i`nuse std::collections::HashMap;`n`n")
+            for ($j = 0; $j -lt 18; $j++) {
+                [void]$sb.Append("pub fn compute_item_${i}_${j}(input_value: u64, factor: u64) -> u64 {`n")
+                [void]$sb.Append("    let mut acc = input_value.wrapping_mul(factor + $j);`n")
+                [void]$sb.Append("    for step in 0..16 {`n")
+                [void]$sb.Append("        acc = acc.wrapping_add(step * $($i + $j + 1));`n")
+                [void]$sb.Append("    }`n")
+                [void]$sb.Append("    let helper = helper_value_$($i % 200)(acc);`n")
+                [void]$sb.Append("    helper ^ acc`n")
+                [void]$sb.Append("}`n`n")
+            }
+            [void]$sb.Append("pub fn helper_value_${i}(x: u64) -> u64 { x.wrapping_add($i) }`n")
+            if ($i -eq 3742) {
+                [void]$sb.Append("`n/// Rounds refund amounts to the nearest cent with retry backoff.`n")
+                [void]$sb.Append("pub fn round_refund_cents(amount_mills: u64, retry_backoff_ms: u64) -> u64 {`n")
+                [void]$sb.Append("    (amount_mills + 5) / 10 + retry_backoff_ms * 0`n")
+                [void]$sb.Append("}`n")
+            }
+            while ($sb.Length -lt 9800) {
+                [void]$sb.Append("// filler comment line for module $i describing state transitions and buffers`n")
+            }
+            [System.IO.File]::WriteAllText((Join-Path $folder ("mod_{0:D4}.rs" -f $i)), $sb.ToString(), $enc)
+        }
+        Invoke-GitBench $Dir5k @("add", "-A")
+        Invoke-GitBench $Dir5k @("commit", "-qm", "init")
+    }
+    if (-not (Test-Path (Join-Path $Dir2k ".git"))) {
+        New-Item -ItemType Directory -Force $Dir2k | Out-Null
+        Invoke-GitBench $Dir2k @("init", "-q")
+        for ($i = 0; $i -lt 2000; $i++) {
+            $folder = Join-Path $Dir2k ("crates\svc_{0:D2}\src" -f [int][math]::Floor($i / 40))
+            [System.IO.Directory]::CreateDirectory($folder) | Out-Null
+            $ext = if ($i % 2 -eq 0) { "rs" } else { "ts" }
+            $sb = [System.Text.StringBuilder]::new(24576)
+            if ($ext -eq "rs") {
+                for ($j = 0; $j -lt 60; $j++) {
+                    [void]$sb.Append("pub struct HandlerState_${i}_${j} { pub counter: u64, pub limit: usize }`n")
+                    [void]$sb.Append("pub async fn process_request_${i}_${j}(state: &mut HandlerState_${i}_${j}, payload: &[u8]) -> usize {`n")
+                    [void]$sb.Append("    let checksum = payload.iter().fold(state.counter, |a, &b| a.wrapping_add(b as u64));`n")
+                    [void]$sb.Append("    let next_id = shared_router_$($i % 150)(checksum);`n")
+                    [void]$sb.Append("    state.counter = next_id;`n")
+                    [void]$sb.Append("    payload.len().min(state.limit)`n")
+                    [void]$sb.Append("}`n")
+                }
+                [void]$sb.Append("pub fn shared_router_${i}(v: u64) -> u64 { v ^ 0x55aa }`n")
+                if ($i -eq 1512) {
+                    [void]$sb.Append("pub fn round_refund_cents(cents: u64) -> u64 { cents }`n")
+                    [void]$sb.Append("pub fn retry_backoff_delay(attempt: u32) -> u64 { 100 << attempt }`n")
+                }
+            } else {
+                for ($j = 0; $j -lt 60; $j++) {
+                    [void]$sb.Append("export interface Config_${i}_${j} { readonly retries: number; readonly timeoutMs: number; }`n")
+                    [void]$sb.Append("export async function dispatchEvent_${i}_${j}(cfg: Config_${i}_${j}, items: string[]): Promise<number> {`n")
+                    [void]$sb.Append("  const total = items.reduce((acc, item) => acc + item.length + cfg.retries, 0);`n")
+                    [void]$sb.Append("  return sharedHelper_$($i % 150)(total) + cfg.timeoutMs;`n")
+                    [void]$sb.Append("}`n")
+                }
+                [void]$sb.Append("export function sharedHelper_${i}(n: number): number { return n + $i; }`n")
+            }
+            [System.IO.File]::WriteAllText((Join-Path $folder ("handler_{0:D4}.$ext" -f $i)), $sb.ToString(), $enc)
+        }
+        Invoke-GitBench $Dir2k @("add", "-A")
+        Invoke-GitBench $Dir2k @("commit", "-qm", "init")
+    }
+}
+
+function Measure-ExePs([string]$Exe, [string[]]$ExeArgs, [int]$Iterations) {
+    $psi = [System.Diagnostics.ProcessStartInfo]::new($Exe)
+    $psi.Arguments = ($ExeArgs | ForEach-Object {
+        if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
+    }) -join ' '
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $times = [System.Collections.Generic.List[double]]::new()
+    $peak = [int64]0
+    $outBytes = 0
+    for ($k = 0; $k -lt ($Iterations + 2); $k++) {
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $p = [System.Diagnostics.Process]::Start($psi)
+        $out = $p.StandardOutput.ReadToEnd()
+        [void]$p.StandardError.ReadToEnd()
+        $p.WaitForExit()
+        $sw.Stop()
+        if ($p.ExitCode -ne 0) {
+            throw "$Exe $($psi.Arguments) exited with $($p.ExitCode)"
+        }
+        if ($k -ge 2) {
+            $times.Add($sw.Elapsed.TotalMilliseconds)
+            if ($p.PeakWorkingSet64 -gt $peak) { $peak = $p.PeakWorkingSet64 }
+            $outBytes = [System.Text.Encoding]::UTF8.GetByteCount($out)
+        }
+    }
+    $sorted = $times | Sort-Object
+    return @{
+        Best = $sorted[0]
+        Median = $sorted[[int][math]::Floor($sorted.Count / 2)]
+        PeakMiB = $peak / 1MB
+        Bytes = $outBytes
+    }
+}
+
 Write-Section "1. Windows Environment & Toolchain"
 try {
     $os = Get-CimInstance Win32_OperatingSystem
@@ -135,6 +302,23 @@ try {
 } catch {
     Log-Line "Defender:      (unavailable / restricted)"
 }
+try {
+    $av = Get-CimInstance -Namespace "root\SecurityCenter2" -ClassName AntiVirusProduct -ErrorAction SilentlyContinue
+    if ($av) {
+        $names = @($av | ForEach-Object { $_.displayName } | Where-Object { $_ }) -join ", "
+        if ($names) { Log-Line "Antivirus:     $names" }
+    }
+} catch {}
+try {
+    $sac = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy" -Name VerifiedAndReputablePolicyState -ErrorAction SilentlyContinue).VerifiedAndReputablePolicyState
+    $sacLabel = switch ($sac) {
+        0 { "Off (0)" }
+        1 { "On / Enforce (1) -- WARNING: blocks unsigned Cargo build scripts and compiled binaries (os error 4551)" }
+        2 { "Evaluation (2)" }
+        default { "unknown ($sac)" }
+    }
+    Log-Line "SmartAppCtrl:  $sacLabel"
+} catch {}
 try {
     $longPaths = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" -Name LongPathsEnabled -ErrorAction SilentlyContinue).LongPathsEnabled
     Log-Line "LongPaths:     LongPathsEnabled=$longPaths"
@@ -199,8 +383,10 @@ $py = Find-Python
 if ($py) {
     Log-Line ("{0,-14} {1} ({2})" -f "python:", $py.Version, ((@($py.Exe) + $py.Args) -join " "))
 } else {
-    Log-Line "python:        NOT FOUND (required for scripts/bench.py synthetic repo generation)"
+    Log-Line "python:        not installed (using built-in PowerShell synthetic repo generator and benchmark runner)"
 }
+$msvcStatus = Import-MsvcEnv
+Log-Line ("{0,-14} {1}" -f "msvc link:", $msvcStatus)
 
 Write-Section "2. Build, Lint, Rustdoc, and Full Test Suite"
 $failed = 0
@@ -264,8 +450,36 @@ if ($py -and (Test-Path $BinPath)) {
         Log-Line "Note: $RepoRoot has no .git folder, so the self-repo benchmark is skipped."
     }
     if ((Run-Logged "scripts/bench.py --runs $Runs --git-others (synthetic + self-repo)" { & $pyExe @pyArgs }) -ne 0) { $failed++ }
+} elseif (Test-Path $BinPath) {
+    Log-Line "Python 3 not found; running built-in PowerShell synthetic benchmark fallback."
+    if ((Run-Logged "Generate synthetic repos (PowerShell fallback)" { Ensure-SyntheticReposPs $Dir5k $Dir2k }) -ne 0) {
+        $failed++
+    } else {
+        $q = "where are refunds rounded and how does the retry backoff work"
+        foreach ($entry in @(
+            @{ Label = "synth-5k (5000 files)"; Path = $Dir5k },
+            @{ Label = "synth-2k-dense (2000 files)"; Path = $Dir2k }
+        )) {
+            $ask = Measure-ExePs $BinPath @("-C", $entry.Path, $q) $Runs
+            $agent = Measure-ExePs $BinPath @("-C", $entry.Path, "--agent", $q) $Runs
+            $gitOth = Measure-ExePs "git" @("-C", $entry.Path, "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "ls-files", "--others", "--exclude-standard", "-z") $Runs
+            Log-Line ("{0,-28}  ASK: {1,6:N2} ms (med {2,6:N2}, {3} B)  agent: {4,6:N2} ms (med {5,6:N2}, {6} B)  RSS: {7,5:N1} MiB  git-others: {8,5:N1} ms (med {9,5:N1})" -f `
+                $entry.Label, $ask.Best, $ask.Median, $ask.Bytes, $agent.Best, $agent.Median, $agent.Bytes, $ask.PeakMiB, $gitOth.Best, $gitOth.Median)
+        }
+        if (Test-Path (Join-Path $RepoRoot ".git")) {
+            $selfQ = "how does secret redaction handle ANSI escape codes and private keys?"
+            foreach ($mode in @(
+                @{ Label = "ASK"; Extra = @() },
+                @{ Label = "--agent"; Extra = @("--agent") },
+                @{ Label = "--list 5"; Extra = @("--list", "5") }
+            )) {
+                $m = Measure-ExePs $BinPath (@("-C", $RepoRoot) + $mode.Extra + @($selfQ)) $Runs
+                Log-Line ("self-repo {0,-18}  best: {1,6:N2} ms  median: {2,6:N2} ms  bytes: {3,6}" -f $mode.Label, $m.Best, $m.Median, $m.Bytes)
+            }
+        }
+    }
 } else {
-    Log-Line "Skipping scripts/bench.py (Python 3 or release binary missing)."
+    Log-Line "Skipping synthetic benchmarks (release binary missing)."
 }
 
 Write-Section "5. Multi-turn Workspace Warm Benchmarks (Q1 + distinct Q2 + identical check)"
@@ -300,6 +514,36 @@ if ($ExtraRepo -and (Test-Path $ExtraRepo) -and (Test-Path $BinPath)) {
             $sorted = $times | Sort-Object
             $label = if ($mode.Count -gt 0) { "--agent" } else { "ASK" }
             Log-Line ("{0,-8} best={1:N2} ms (med {2:N2})" -f $label, $sorted[0], $sorted[[math]::Floor($Runs / 2)])
+        }
+    }
+}
+
+if ($Trace) {
+    Write-Section "7. Optional ETW Performance Trace (WPR CPU + FileIO)"
+    $tracePath = Join-Path $RepoRoot "wherein-trace.etl"
+    if (-not $isAdmin) {
+        Log-Line "Skipping -Trace: WPR ETW capture requires an Administrator PowerShell prompt."
+    } elseif (-not (Get-Command wpr.exe -ErrorAction SilentlyContinue)) {
+        Log-Line "Skipping -Trace: wpr.exe not found."
+    } elseif (-not (Test-Path $BinPath) -or -not (Test-Path $Dir5k)) {
+        Log-Line "Skipping -Trace: release binary or synth-5k repo missing."
+    } else {
+        $q = "where are refunds rounded and how does the retry backoff work"
+        # Warm OS cache before tracing so the ETL captures steady-state hotspots.
+        & $BinPath -C $Dir5k $q > $null 2> $null
+        & wpr.exe -cancel > $null 2> $null
+        $startExit = Run-Logged "wpr -start CPU -start FileIO -filemode" { wpr.exe -start CPU -start FileIO -filemode }
+        if ($startExit -eq 0) {
+            for ($i = 0; $i -lt 5; $i++) {
+                & $BinPath -C $Dir5k $q > $null 2> $null
+            }
+            $stopExit = Run-Logged "wpr -stop $tracePath" { wpr.exe -stop $tracePath }
+            if ($stopExit -eq 0 -and (Test-Path $tracePath)) {
+                $etlMiB = (Get-Item $tracePath).Length / 1MB
+                Log-Line ("Saved ETW trace: {0} ({1:N1} MiB). Open in Windows Performance Analyzer (WPA) to inspect CPU samples and FileIO CreateFile counts." -f $tracePath, $etlMiB)
+            }
+        } else {
+            & wpr.exe -cancel > $null 2> $null
         }
     }
 }

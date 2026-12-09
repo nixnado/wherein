@@ -13,14 +13,21 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
-use crate::{Error, files::MAX_LISTED, read::open_read};
+use crate::{
+    Error,
+    files::MAX_LISTED,
+    read::{open_read, open_read_under, parallel},
+};
 
 /// A larger index is left to Git.
 const MAX_INDEX_BYTES: u64 = 256 * 1024 * 1024;
-/// A larger Git config file is left to Git instead of read into memory.
+/// A larger Git config or ignore file is left to Git instead of read into memory.
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
+/// Maximum directories visited by the native untracked probe before deferring to Git.
+const MAX_PROBE_DIRS: usize = 4096;
 /// Minimum encoded size of one Git index entry (fixed header + NUL), used to bound preallocation.
 const MIN_INDEX_ENTRY_BYTES: usize = 63;
 /// The length of the checksum that ends an index of a SHA-1 repository.
@@ -39,9 +46,14 @@ const LOCATION_SETTINGS: &[&str] = &[
     "GIT_CONFIG_COUNT",
 ];
 
-/// The `git` program to run. On macOS `/usr/bin/git` is a stand-in that looks up the developer
-/// tools each time it runs, which costs more than the listing. When it is the `git` that a search
-/// of `PATH` finds, the one it would run is run directly.
+/// The `git` program to run.
+///
+/// - On macOS `/usr/bin/git` is an Xcode stand-in that looks up developer tools on every run.
+/// - On Windows `...\Git\cmd\git.exe` (and `...\Git\bin\git.exe`) is a small wrapper shim that
+///   spawns `...\Git\ucrt64\bin\git.exe` (or `mingw64\bin\git.exe`), doubling process-creation
+///   and antivirus-scan overhead (~15 ms extra per invocation).
+///
+/// When `PATH` resolves to one of those wrappers, the underlying `git` binary is run directly.
 fn program() -> PathBuf {
     #[cfg(target_os = "macos")]
     {
@@ -58,6 +70,37 @@ fn program() -> PathBuf {
                 let git = developer.join("usr/bin/git");
                 if developer.is_absolute() && git.is_file() {
                     return git;
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+        let first = env::var_os("PATH").and_then(|paths| {
+            env::split_paths(&paths)
+                .map(|folder| folder.join("git.exe"))
+                .find(|candidate| candidate.is_file())
+        });
+        if let Some(found) = first
+            && let Some(parent) = found.parent()
+            && let Some(dir_name) = parent.file_name().and_then(|name| name.to_str())
+            && (dir_name.eq_ignore_ascii_case("cmd") || dir_name.eq_ignore_ascii_case("bin"))
+            && let Some(prefix) = parent.parent()
+        {
+            for rel in [
+                r"ucrt64\bin\git.exe",
+                r"mingw64\bin\git.exe",
+                r"mingw32\bin\git.exe",
+            ] {
+                let direct = prefix.join(rel);
+                if let Ok(meta) = fs::symlink_metadata(&direct)
+                    && meta.is_file()
+                    && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+                {
+                    return direct;
                 }
             }
         }
@@ -111,11 +154,19 @@ fn listed(child: Child) -> Result<Vec<String>, Error> {
         .collect())
 }
 
-/// A listing of a project's files under way: the tracked files are known, and Git is still
-/// looking for untracked ones.
+/// How untracked files will be collected for a [`Listing`].
+enum Untracked {
+    /// Proven empty by the native directory probe: no `git` subprocess was needed.
+    Empty,
+    /// A background `git ls-files --others --exclude-standard` process is running.
+    Git(Child),
+}
+
+/// A listing of a project's files under way: the tracked files are known, and untracked files are
+/// either already proven empty or being listed by Git in the background.
 pub(crate) struct Listing {
     pub tracked: Vec<String>,
-    untracked: Child,
+    untracked: Untracked,
 }
 
 impl Listing {
@@ -137,23 +188,32 @@ impl Listing {
         {
             return Ok(None);
         }
-        // Git starts first, so it runs while the index is read.
-        let untracked = ls_files(root, &["--others", "--exclude-standard"])?;
-        match tracked_inner(root, is_canonical) {
-            Some(tracked) => Ok(Some(Self { tracked, untracked })),
-            None => {
-                let mut untracked = untracked;
-                let _ = untracked.kill();
-                let _ = untracked.wait();
-                Ok(None)
-            }
+        let Some(info) = tracked_inner(root, is_canonical) else {
+            return Ok(None);
+        };
+        if info.at_repo_top
+            && !info.files.is_empty()
+            && untracked_is_empty(&info.root, &info.common_dir, &info.files)
+        {
+            return Ok(Some(Self {
+                tracked: info.files,
+                untracked: Untracked::Empty,
+            }));
         }
+        let untracked = ls_files(root, &["--others", "--exclude-standard"])?;
+        Ok(Some(Self {
+            tracked: info.files,
+            untracked: Untracked::Git(untracked),
+        }))
     }
 
     /// The untracked files Git does not ignore, once it has listed them. An error when Git found
     /// no repository, even though an index was read.
     pub fn untracked(self) -> Result<Vec<String>, Error> {
-        listed(self.untracked)
+        match self.untracked {
+            Untracked::Empty => Ok(Vec::new()),
+            Untracked::Git(child) => listed(child),
+        }
     }
 }
 
@@ -178,15 +238,24 @@ pub(crate) fn every_file(root: &Path) -> Result<Vec<String>, Error> {
     )?)
 }
 
+/// Tracked files read directly from `.git/index`, plus repository paths needed by the native
+/// untracked probe.
+struct TrackedInfo {
+    files: Vec<String>,
+    root: PathBuf,
+    common_dir: PathBuf,
+    at_repo_top: bool,
+}
+
 /// The tracked files under `root`, relative to it, as the index lists them. Nothing when the
 /// repository is set up in a way this does not follow: a work tree configured elsewhere, another
 /// hash than SHA-1, configuration that includes other files, or an index that is split or sparse.
 #[cfg(test)]
 fn tracked(root: &Path) -> Option<Vec<String>> {
-    tracked_inner(root, false)
+    tracked_inner(root, false).map(|info| info.files)
 }
 
-fn tracked_inner(root: &Path, is_canonical: bool) -> Option<Vec<String>> {
+fn tracked_inner(root: &Path, is_canonical: bool) -> Option<TrackedInfo> {
     let canonical;
     let root = if is_canonical {
         root
@@ -206,15 +275,15 @@ fn tracked_inner(root: &Path, is_canonical: bool) -> Option<Vec<String>> {
         under.push('/');
     }
 
-    let common = match read_small(&git.join("commondir")) {
+    let common = match read_small_under(&top, &git.join("commondir")) {
         Some(common) => git.join(common.trim_end()),
         None => git.clone(),
     };
     for config in [common.join("config"), git.join("config.worktree")] {
-        let text = match fs::symlink_metadata(&config) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Ok(_) => read_bounded(&config, MAX_CONFIG_BYTES)?,
-            Err(_) => return None,
+        let text = match read_bounded_under_opt(&top, &config, MAX_CONFIG_BYTES) {
+            Ok(None) => continue,
+            Ok(Some(bytes)) => bytes,
+            Err(()) => return None,
         };
         let text = String::from_utf8_lossy(&text).to_ascii_lowercase();
         if ["worktree", "objectformat", "include"]
@@ -226,14 +295,27 @@ fn tracked_inner(root: &Path, is_canonical: bool) -> Option<Vec<String>> {
     }
 
     let index_path = git.join("index");
-    let index = match fs::symlink_metadata(&index_path) {
-        Ok(metadata) if metadata.is_file() => open_read(&index_path).ok()?,
+    let (index, index_len) = match open_read_under(&top, &index_path) {
+        Ok(file) => {
+            let meta = file.metadata().ok()?;
+            if !meta.is_file() || meta.len() > MAX_INDEX_BYTES {
+                return None;
+            }
+            (file, usize::try_from(meta.len()).unwrap_or(0))
+        }
         // A repository with nothing added yet has no index.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Some(TrackedInfo {
+                files: Vec::new(),
+                root: root.to_owned(),
+                common_dir: common,
+                at_repo_top: under.is_empty(),
+            });
+        }
         // A symlink, pipe or device at `.git/index` is never opened here.
-        _ => return None,
+        Err(_) => return None,
     };
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(index_len);
     index
         .take(MAX_INDEX_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -255,7 +337,339 @@ fn tracked_inner(root: &Path, is_canonical: bool) -> Option<Vec<String>> {
         }
     })?;
     files.dedup();
-    Some(files)
+    Some(TrackedInfo {
+        files,
+        root: root.to_owned(),
+        common_dir: common,
+        at_repo_top: under.is_empty(),
+    })
+}
+
+/// Conservative, strictly sound subset of `.gitignore` / `.git/info/exclude` positive rules.
+///
+/// Only unambiguous positive rules are stored (never negations, character classes, escapes, or
+/// globstars). If any `!` negation appears in the loaded ignore files, `allow_prune` is cleared so
+/// the probe never skips a directory or file that a negation could re-include. Therefore this
+/// matcher can never over-ignore: any uncertain entry simply causes the probe to return `false`
+/// and defer to `git ls-files --others --exclude-standard`.
+#[derive(Default)]
+struct SimpleIgnore {
+    allow_prune: bool,
+    anchored_dirs: Vec<String>,
+    anchored_any: Vec<String>,
+    name_dirs: Vec<String>,
+    name_any: Vec<String>,
+    extensions: Vec<String>,
+}
+
+impl SimpleIgnore {
+    /// Loads positive ignore rules from `root/.gitignore` and `git_dir/info/exclude`.
+    /// Returns `None` if an ignore file exists but is a symlink, unreadable, or exceeds
+    /// [`MAX_CONFIG_BYTES`].
+    fn load(root: &Path, git_dir: &Path) -> Option<Self> {
+        let mut ignore = Self {
+            allow_prune: true,
+            ..Self::default()
+        };
+        for path in [
+            root.join(".gitignore"),
+            git_dir.join("info").join("exclude"),
+        ] {
+            match read_bounded_under_opt(root, &path, MAX_CONFIG_BYTES) {
+                Ok(None) => continue,
+                Ok(Some(bytes)) => ignore.parse(&String::from_utf8_lossy(&bytes)),
+                Err(()) => return None,
+            }
+        }
+        Some(ignore)
+    }
+
+    fn parse(&mut self, text: &str) {
+        for raw in text.lines() {
+            let line = raw.trim_end_matches('\r').trim_end_matches(' ');
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with('!') {
+                // A negation rule can re-include files; disable pruning so Git decides.
+                self.allow_prune = false;
+                return;
+            }
+            // Skip any pattern with escapes, character classes, or `?` wildcards.
+            if line.contains(['\\', '[', ']', '?']) {
+                continue;
+            }
+            let dir_only = line.ends_with('/');
+            let trimmed = line.strip_suffix('/').unwrap_or(line);
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(anchored) = trimmed.strip_prefix('/') {
+                if anchored.is_empty() || anchored.contains(['*', '/']) {
+                    continue;
+                }
+                if dir_only {
+                    self.anchored_dirs.push(anchored.to_owned());
+                } else {
+                    self.anchored_any.push(anchored.to_owned());
+                }
+                continue;
+            }
+            if trimmed.contains('/') {
+                continue;
+            }
+            if let Some(suffix) = trimmed.strip_prefix('*') {
+                if !suffix.is_empty() && !suffix.contains('*') && !dir_only {
+                    self.extensions.push(suffix.to_owned());
+                }
+                continue;
+            }
+            if trimmed.contains('*') {
+                continue;
+            }
+            if dir_only {
+                self.name_dirs.push(trimmed.to_owned());
+            } else {
+                self.name_any.push(trimmed.to_owned());
+            }
+        }
+    }
+
+    fn matches_dir(&self, rel: &str, name: &str) -> bool {
+        if !self.allow_prune {
+            return false;
+        }
+        let at_root = !rel.contains('/');
+        (at_root
+            && (self.anchored_dirs.iter().any(|p| p == name)
+                || self.anchored_any.iter().any(|p| p == name)))
+            || self.name_dirs.iter().any(|p| p == name)
+            || self.name_any.iter().any(|p| p == name)
+    }
+
+    fn matches_file(&self, rel: &str, name: &str) -> bool {
+        if !self.allow_prune {
+            return false;
+        }
+        let at_root = !rel.contains('/');
+        (at_root && self.anchored_any.iter().any(|p| p == name))
+            || self.name_any.iter().any(|p| p == name)
+            || self.extensions.iter().any(|ext| name.ends_with(ext))
+    }
+}
+
+/// Returns `true` if `sorted` contains `path`.
+#[inline]
+fn is_tracked(sorted: &[String], path: &str) -> bool {
+    sorted
+        .binary_search_by(|entry| entry.as_str().cmp(path))
+        .is_ok()
+}
+
+/// Returns `true` if `sorted` contains any path starting with `dir_prefix` (which must end in `/`).
+#[inline]
+fn has_tracked_under(sorted: &[String], dir_prefix: &str) -> bool {
+    let idx = sorted.partition_point(|entry| entry.as_str() < dir_prefix);
+    sorted
+        .get(idx)
+        .is_some_and(|entry| entry.starts_with(dir_prefix))
+}
+
+/// Returns `true` if `entry` is a symlink or (on Windows) any reparse point such as an NTFS
+/// junction. Never follows links.
+fn entry_is_reparse(entry: &fs::DirEntry) -> Option<bool> {
+    let ft = entry.file_type().ok()?;
+    if ft.is_symlink() {
+        return Some(true);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        let meta = entry.metadata().ok()?;
+        Some(meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        Some(false)
+    }
+}
+
+/// Returns `true` if a nested `.gitignore` file contains a `!` negation (or cannot be safely
+/// read), in which case pruning inside that subtree is unsafe.
+fn gitignore_file_has_negation(root: &Path, path: &Path) -> bool {
+    match read_bounded_under_opt(root, path, MAX_CONFIG_BYTES) {
+        Ok(Some(bytes)) => String::from_utf8_lossy(&bytes)
+            .lines()
+            .any(|line| line.trim_end_matches('\r').starts_with('!')),
+        Ok(None) => false,
+        Err(()) => true,
+    }
+}
+
+/// Walks the working tree at `root` to prove whether `git ls-files --others --exclude-standard`
+/// is empty without spawning `git`.
+///
+/// Soundness contract: returns `true` **only** when every file on disk is either in `tracked` or
+/// provably matched by a negation-free positive rule in `.gitignore` / `.git/info/exclude`, with
+/// no symlinks/junctions outside `tracked`, no nested `.git` repositories, and no I/O errors.
+/// Returns `false` at the first counterexample or uncertainty so the caller falls back to `git`.
+fn untracked_is_empty(root: &Path, git_dir: &Path, tracked: &[String]) -> bool {
+    let Some(ignore) = SimpleIgnore::load(root, git_dir) else {
+        return false;
+    };
+    let Ok(entries) = fs::read_dir(root) else {
+        return false;
+    };
+    let mut top_dirs: Vec<String> = Vec::new();
+    let mut prefix_buf = String::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let os_name = entry.file_name();
+        let Some(name) = os_name.to_str() else {
+            return false;
+        };
+        if name == ".git" {
+            continue;
+        }
+        let Some(reparse) = entry_is_reparse(&entry) else {
+            return false;
+        };
+        if reparse {
+            if is_tracked(tracked, name) {
+                continue;
+            }
+            return false;
+        }
+        let Ok(ft) = entry.file_type() else {
+            return false;
+        };
+        if ft.is_dir() {
+            if is_tracked(tracked, name) {
+                // Gitlink / submodule: let Git decide.
+                return false;
+            }
+            prefix_buf.clear();
+            prefix_buf.push_str(name);
+            prefix_buf.push('/');
+            if !has_tracked_under(tracked, &prefix_buf) && ignore.matches_dir(name, name) {
+                continue;
+            }
+            top_dirs.push(name.to_owned());
+        } else if ft.is_file() {
+            if is_tracked(tracked, name) || ignore.matches_file(name, name) {
+                continue;
+            }
+            return false;
+        } else {
+            return false;
+        }
+    }
+
+    if top_dirs.is_empty() {
+        return true;
+    }
+
+    let abort = AtomicBool::new(false);
+    let visited = AtomicUsize::new(1);
+
+    let walk_subtree = |start_rel: &String| {
+        let mut stack: Vec<(PathBuf, String)> = vec![(root.join(start_rel), start_rel.clone())];
+        let mut rel_buf = String::with_capacity(128);
+        while let Some((dir_path, dir_rel)) = stack.pop() {
+            if abort.load(Ordering::Relaxed) {
+                return;
+            }
+            if visited.fetch_add(1, Ordering::Relaxed) >= MAX_PROBE_DIRS {
+                abort.store(true, Ordering::Relaxed);
+                return;
+            }
+            let Ok(entries) = fs::read_dir(&dir_path) else {
+                abort.store(true, Ordering::Relaxed);
+                return;
+            };
+            rel_buf.clear();
+            rel_buf.push_str(&dir_rel);
+            rel_buf.push('/');
+            let base_len = rel_buf.len();
+            for entry in entries {
+                if abort.load(Ordering::Relaxed) {
+                    return;
+                }
+                let Ok(entry) = entry else {
+                    abort.store(true, Ordering::Relaxed);
+                    return;
+                };
+                let os_name = entry.file_name();
+                let Some(name) = os_name.to_str() else {
+                    abort.store(true, Ordering::Relaxed);
+                    return;
+                };
+                if name == ".git" {
+                    // Nested repository / submodule inside a subdirectory: let Git handle it.
+                    abort.store(true, Ordering::Relaxed);
+                    return;
+                }
+                if name == ".gitignore" && gitignore_file_has_negation(root, &entry.path()) {
+                    abort.store(true, Ordering::Relaxed);
+                    return;
+                }
+                rel_buf.truncate(base_len);
+                rel_buf.push_str(name);
+                let Some(reparse) = entry_is_reparse(&entry) else {
+                    abort.store(true, Ordering::Relaxed);
+                    return;
+                };
+                if reparse {
+                    if is_tracked(tracked, &rel_buf) {
+                        continue;
+                    }
+                    abort.store(true, Ordering::Relaxed);
+                    return;
+                }
+                let Ok(ft) = entry.file_type() else {
+                    abort.store(true, Ordering::Relaxed);
+                    return;
+                };
+                if ft.is_dir() {
+                    if is_tracked(tracked, &rel_buf) {
+                        abort.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    rel_buf.push('/');
+                    let has_tracked = has_tracked_under(tracked, &rel_buf);
+                    rel_buf.pop();
+                    if !has_tracked && ignore.matches_dir(&rel_buf, name) {
+                        continue;
+                    }
+                    stack.push((entry.path(), rel_buf.clone()));
+                } else if ft.is_file() {
+                    if is_tracked(tracked, &rel_buf) || ignore.matches_file(&rel_buf, name) {
+                        continue;
+                    }
+                    abort.store(true, Ordering::Relaxed);
+                    return;
+                } else {
+                    abort.store(true, Ordering::Relaxed);
+                    return;
+                }
+            }
+        }
+    };
+
+    if top_dirs.len() >= 4 {
+        parallel(&top_dirs, || (), |_, dir| walk_subtree(dir));
+    } else {
+        for dir in &top_dirs {
+            walk_subtree(dir);
+            if abort.load(Ordering::Relaxed) {
+                return false;
+            }
+        }
+    }
+    !abort.load(Ordering::Relaxed)
 }
 
 /// The top of the work tree that holds `root` and its Git folder, found as Git finds them: the
@@ -266,6 +680,14 @@ fn repository(root: &Path) -> Option<(PathBuf, PathBuf)> {
         let Ok(metadata) = fs::symlink_metadata(&dot_git) else {
             continue;
         };
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return None;
+            }
+        }
         if metadata.is_dir() {
             return Some((folder.to_owned(), dot_git));
         }
@@ -279,19 +701,47 @@ fn repository(root: &Path) -> Option<(PathBuf, PathBuf)> {
     None
 }
 
+/// Reads a small regular file under canonical `root` up to `limit` bytes without following
+/// symlinks or blocking on pipes.
+///
+/// Returns `Ok(None)` when the file does not exist, `Ok(Some(bytes))` on a regular file within
+/// `limit`, and `Err(())` when it is a symlink, non-regular file, larger than `limit`, or
+/// unreadable.
+fn read_bounded_under_opt(root: &Path, path: &Path, limit: u64) -> Result<Option<Vec<u8>>, ()> {
+    let file = match open_read_under(root, path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    let metadata = file.metadata().map_err(|_| ())?;
+    if !metadata.is_file() || metadata.len() > limit {
+        return Err(());
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ())?;
+    if bytes.len() as u64 > limit {
+        return Err(());
+    }
+    Ok(Some(bytes))
+}
+
+/// A small text file under canonical `root`, such as `.git/commondir`.
+fn read_small_under(root: &Path, path: &Path) -> Option<String> {
+    String::from_utf8(read_bounded_under_opt(root, path, 4096).ok()??).ok()
+}
+
 /// Reads a small regular file up to `limit` bytes without following symlinks or blocking on pipes.
 /// Returns `None` if the file is missing, non-regular, or larger than `limit`.
 fn read_bounded(path: &Path, limit: u64) -> Option<Vec<u8>> {
-    let metadata = fs::symlink_metadata(path).ok()?;
+    let file = open_read(path).ok()?;
+    let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.len() > limit {
         return None;
     }
-    let mut bytes = Vec::new();
-    open_read(path)
-        .ok()?
-        .take(limit + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+    file.take(limit + 1).read_to_end(&mut bytes).ok()?;
     (bytes.len() as u64 <= limit).then_some(bytes)
 }
 
@@ -511,5 +961,73 @@ mod tests {
         assert_eq!(tracked(root), Some(Vec::new()));
         assert_eq!(git_files(root).expect("listed"), ["new.rs"]);
         assert!(OsStr::new("git") == program().as_os_str() || program().is_absolute());
+    }
+
+    #[test]
+    fn simple_ignore_matches_positive_rules_and_disables_on_negation() {
+        let mut ignore = SimpleIgnore {
+            allow_prune: true,
+            ..SimpleIgnore::default()
+        };
+        ignore.parse("# comment\n/target\n__pycache__/\n*.log\n.DS_Store\n");
+        assert!(ignore.allow_prune);
+        assert!(ignore.matches_dir("target", "target"));
+        assert!(!ignore.matches_dir("sub/target", "target"));
+        assert!(ignore.matches_dir("sub/__pycache__", "__pycache__"));
+        assert!(!ignore.matches_file("sub/__pycache__", "__pycache__"));
+        assert!(ignore.matches_file("sub/debug.log", "debug.log"));
+        assert!(ignore.matches_file("sub/.DS_Store", ".DS_Store"));
+
+        // Any `!` negation disables pruning so Git makes the final decision.
+        ignore.parse("!important.log\n");
+        assert!(!ignore.allow_prune);
+        assert!(!ignore.matches_dir("target", "target"));
+        assert!(!ignore.matches_file("debug.log", "debug.log"));
+    }
+
+    #[test]
+    fn native_untracked_probe_matches_git_across_clean_ignored_dirty_and_negation_repos() {
+        let folder = project("2");
+        let root = folder.path();
+        let git_dir = root.join(".git");
+        let tracked_files = tracked(root).expect("tracked");
+
+        // 1. Clean repo: probe proves untracked is empty without spawning git.
+        assert!(untracked_is_empty(root, &git_dir, &tracked_files));
+        let mut via_listing = git_files(root).expect("git_files");
+        via_listing.sort();
+        let mut via_git = every_file(root).expect("every_file");
+        via_git.sort();
+        assert_eq!(via_listing, via_git);
+
+        // 2. Ignored build folder (like `/target`): still proven empty, zero git spawn.
+        fs::write(root.join(".gitignore"), "/target\n*.log\n").expect("gitignore");
+        git(root, &["add", ".gitignore"]);
+        let tracked_files = tracked(root).expect("tracked");
+        fs::create_dir_all(root.join("target/debug")).expect("target dir");
+        fs::write(root.join("target/debug/bin.o"), "ignored").expect("ignored file");
+        fs::write(root.join("src/trace.log"), "ignored").expect("ignored log");
+        assert!(untracked_is_empty(root, &git_dir, &tracked_files));
+
+        // 3. Real untracked file: probe returns false and falls back to git accurately.
+        fs::write(root.join("src/untracked.rs"), "pub fn u() {}\n").expect("untracked");
+        assert!(!untracked_is_empty(root, &git_dir, &tracked_files));
+        let mut via_listing = git_files(root).expect("git_files");
+        via_listing.sort();
+        let mut via_git = every_file(root).expect("every_file");
+        via_git.sort();
+        assert_eq!(via_listing, via_git);
+        assert!(via_listing.iter().any(|p| p == "src/untracked.rs"));
+        fs::remove_file(root.join("src/untracked.rs")).expect("remove untracked");
+
+        // 4. Negation in `.gitignore`: probe refuses to prune and defers to git.
+        fs::write(root.join(".gitignore"), "/target\n*.log\n!src/trace.log\n").expect("negation");
+        assert!(!untracked_is_empty(root, &git_dir, &tracked_files));
+        let mut via_listing = git_files(root).expect("git_files");
+        via_listing.sort();
+        let mut via_git = every_file(root).expect("every_file");
+        via_git.sort();
+        assert_eq!(via_listing, via_git);
+        assert!(via_listing.iter().any(|p| p == "src/trace.log"));
     }
 }

@@ -173,7 +173,7 @@ Agents regularly run against third-party pull requests, unfamiliar repositories,
 - `repomix` deserves real credit for shipping `secretlint` enabled by default. It caught the inline GitHub token and dropped the whole file rather than leaking it, though that means the agent does not see the safe code in that file, and `secretlint` did not flag `credentials.json` with a generic `api_key` value.
 - `probe`, `rg`, and `gitingest` all safely skip dotfiles, external symlinks, and named pipes, which already avoids several common traps. They are search/packing tools rather than redaction boundaries, so they do not filter non-dotfile credential names or redact inline secrets.
 - `files-to-prompt` is a thin file-concatenation pipe; on untrusted repos it followed the symlink out of the project and blocked on the named pipe, so callers should feed it vetted file lists rather than pointing it at an untrusted directory tree.
-- `wherein` combines symlink/FIFO confinement (TOCTOU-free `openat(O_DIRECTORY | O_NOFOLLOW)` across indexing, `Workspace` stat checks, and output `reread_text` on Unix; pre-open reparse-point checks on Windows), non-dotfile credential filtering (`credentials.json`, `*.env`, `*.tfstate*`, `*-sa.json`, `.tfvars`, `.pem`, `.p8`, keychains, etc.), in-place secret redaction (34 rules behind a single-pass Teddy SIMD `aho-corasick` prefilter) while keeping surrounding code readable, control/ANSI/Unicode-tag stripping, and collision-free file boundary fences (widened over both path and content, with `<`/`>` rejected in paths). Even so, as noted in [README.md](../README.md), pattern-based filtering and redaction are best-effort safeguards, not a security guarantee.
+- `wherein` combines symlink/FIFO confinement (TOCTOU-free `openat(O_DIRECTORY | O_NOFOLLOW)` across indexing, `Workspace` stat checks, and output `reread_text` on Unix; pre-open parent-directory reparse-point checks plus single-open `FILE_FLAG_OPEN_REPARSE_POINT` handle verification on Windows), non-dotfile credential filtering (`credentials.json`, `*.env`, `*.tfstate*`, `*-sa.json`, `.tfvars`, `.pem`, `.p8`, keychains, etc.), in-place secret redaction (34 rules behind a single-pass Teddy SIMD `aho-corasick` prefilter) while keeping surrounding code readable, control/ANSI/Unicode-tag stripping, and collision-free file boundary fences (widened over both path and content, with `<`/`>` rejected in paths). Even so, as noted in [README.md](../README.md), pattern-based filtering and redaction are best-effort safeguards, not a security guarantee.
 
 ---
 
@@ -187,3 +187,37 @@ Agents regularly run against third-party pull requests, unfamiliar repositories,
 | Quick whole-repo prompt digest from a GitHub URL in Python | **`gitingest`** |
 | Piping a custom list of files into XML or Markdown blocks | **`files-to-prompt`** |
 | Fast (`28.5 ms` Linux / `54.4 ms` macOS cold-process on 5k synthetic files; `7.4 to 17.4 ms` warm via `Workspace`), zero-index, question-ranked budgeted context or agent starting points with built-in credential/symlink/redaction safety and a safe Rust library (`#![forbid(unsafe_code)]`) | **`wherein`** |
+
+---
+
+## 6. Windows observations and agent comparison (provisional, pre-CI)
+
+> **Environment & measurement disclaimer:** The Windows measurements below were captured on a 16-logical-core Windows 11 machine running **Bitdefender real-time antivirus** and **Windows Smart App Control in Enforce mode (`VerifiedAndReputablePolicyState = 1`)**. Both security layers materially affect Windows measurements:
+> - Real-time antivirus minifilter hooks inspect every path-based `CreateFileW` call (~100–140 µs per open, compared with ~1–2 µs on Linux).
+> - Smart App Control blocks execution of freshly compiled unsigned binaries (`os error 4551`), which prevented running `wherein.exe` directly on this host.
+>
+> Accordingly, the tables below report **(a)** directly measured Windows filesystem / Git-process primitive costs that drove the Windows optimisations, and **(b)** directly measured Windows coding-agent discovery latency and token counts compared against `wherein`'s deterministic output budgets (`Budget::AGENT` and `Budget::ASK`). End-to-end Windows `wherein.exe` CLI timings will be added once the `Windows benchmark` GitHub Actions workflow runs after the repository goes public.
+
+### A. Measured Windows I/O and Git-process bottlenecks (5,000-file repo, warm OS cache)
+
+| Operation (single-threaded warm cache, Bitdefender + Smart App Control active) | Before | After optimisation | Change |
+|---|---:|---:|---:|
+| Per-file read across 5,000 files (2 opens: `lstat` + `open` + `read` → 1 open: `open_plain` with `FILE_FLAG_SEQUENTIAL_SCAN` + `read_known_size`) | `1,667.4 ms` (`333.5 µs/f`) | `1,085.0 ms` (`217.0 µs/f`) | **−35%** (−5,000 `CreateFileW` calls) |
+| Warm `Workspace` stat pass across 5,000 files (per-file `symlink_metadata` → batched `FindFirstFileExW` / `read_dir` across 100 folders) | `503.9 ms` (`100.8 µs/f`) | `12.4 ms` total | **~41× faster** |
+| `git ls-files --others` on small repo (`cmd\git.exe` 43 KB shim → direct `ucrt64\bin\git.exe` → zero-spawn native probe on clean/ignored-only repos) | `45.1 ms` (med `47.0 ms`) | `32.8 ms` (med `34.7 ms`, direct) / **0 ms** (zero-spawn probe) | **−27%** when dirty; **−45 ms** when clean/ignored-only |
+
+### B. Windows coding agent (Antigravity sandbox without `wherein`/`rg`) vs. `wherein`
+
+To compare what a standard Windows coding agent spends locating relevant files (PowerShell `Get-ChildItem` file listing + `Select-String` search + `read_file` on candidate files) against `wherein`, we measured three anonymized repositories on the same Windows host:
+
+- **Repo-A (small):** 46 source/doc/test files (single-question lookup across redaction and control-stripping code)
+- **Repo-B (medium-dense):** 2,000 Rust + TypeScript files (`41.5 MB`, ~20.7 KB/file)
+- **Repo-C (large):** 5,000 Rust files (`49.2 MB`, ~9.8 KB/file)
+
+| Repository | Antigravity (Windows PowerShell `list` + `Select-String` + `read_file`) | Antigravity context bytes (~tokens) | `wherein --agent` bytes (~tokens)* | `wherein` ASK bytes (~tokens)* | Token reduction (`--agent` vs. Antigravity) |
+|---|---:|---:|---:|---:|---:|
+| **Repo-A** (46 files) | `232.8 ms` (`158 ms` list + `68 ms` grep + `7 ms` read 3 files, 3–5 LLM turns) | `95,820 B` (`~23,955 tok`) | `3,160 B` (`~790 tok`) | `10,844 B` (`~2,711 tok`) | **~30× fewer tokens** |
+| **Repo-B** (2,000 dense files) | `1,152.5 ms` (`108 ms` list + `1,044 ms` grep + `1 ms` read 1 file, 3+ LLM turns) | `90,546 B` (`~22,636 tok`) | `~2,900 B` (`~725 tok`) | `~9,700 B` (`~2,425 tok`) | **~31× fewer tokens** |
+| **Repo-C** (5,000 files) | `1,726.5 ms` (`193 ms` list + `1,533 ms` grep + `1 ms` read 1 file, 3+ LLM turns) | `110,112 B` (`~27,528 tok`) | `2,873 B` (`~718 tok`) | `9,693 B` (`~2,423 tok`) | **~38× fewer tokens** |
+
+*\*`wherein` output byte and token sizes are deterministic across operating systems. End-to-end Windows `wherein.exe` CLI latency (expected ~5–15 ms on Repo-A with the zero-spawn probe and ~50–150 ms on Repo-C across 16 threads) will be measured and added here once the public GitHub Actions `Windows benchmark` workflow runs. In addition to local tool latency (`0.23 s` to `1.73 s`), the unassisted agent approach incurs 3–5 separate LLM round-trips (~10–25+ seconds of model latency) before editing begins, whereas `wherein` returns ranked starting points or redacted excerpts in a single tool call.*
