@@ -153,14 +153,16 @@ let prompt = format!("{}\n\nWhere are refunds rounded?", selection.text());
   untracked file discovery, or `wherein::Files::Listed(paths)` to supply your own relative file
   list.
 - For multi-turn agent harnesses that ask repeated questions against the same repository, use
-  `wherein::Workspace`. It keeps a compact, stat-validated in-memory index (no file contents and
-  nothing written to disk) so unchanged files are not re-opened while edits, additions, deletions,
-  and symlink swaps are detected automatically:
+  `wherein::Workspace`. It keeps a compact, stat-validated in-memory inverted index (no file
+  contents and nothing written to disk, optionally bounded via `with_max_memory_bytes` /
+  `memory_bytes`) so unchanged files are not re-opened while edits, additions, deletions, and
+  symlink swaps are detected automatically:
 
 ```rust
 use std::path::Path;
 
-let mut ws = wherein::Workspace::open(Path::new("."))?;
+let mut ws = wherein::Workspace::open(Path::new("."))?
+    .with_max_memory_bytes(256 * 1024 * 1024);
 let turn1 = ws.gather(wherein::Files::Git, "where are refunds rounded", wherein::Budget::AGENT)?;
 let turn2 = ws.gather(wherein::Files::Git, "how does retry backoff work", wherein::Budget::AGENT)?;
 ```

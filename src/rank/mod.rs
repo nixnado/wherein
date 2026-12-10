@@ -16,39 +16,38 @@ mod stem;
 
 use crate::index::Source;
 
-pub(crate) use query::Query;
+pub(crate) use query::{MAX_TERMS, Query};
 pub(crate) use scan::{
     CacheScratch, CachedScan, Hits, Scan, Scratch, defines, hits, scan, scan_for_cache,
 };
 pub use stem::has_link;
 pub(crate) use stem::{
-    definition_bloom, each_raw_bytes, normalized_stem, stem_eq, terms_of, tokens,
+    definition_bloom, each_raw_bytes, normalized_stem, stem_eq, terms_of, tokens, tokens_bytes,
 };
 
 use graph::{active_neighbour_scores, full_neighbour_scores};
-use query::MAX_TERMS;
 
-const NAMED: f64 = 30.0;
-const NAMED_BY_FILE_NAME: f64 = 25.0;
+pub(crate) const NAMED: f64 = 30.0;
+pub(crate) const NAMED_BY_FILE_NAME: f64 = 25.0;
 /// The most a path or a definition adds for one word, when only one file has it. A word that many
 /// files have adds less, in proportion to how rare it is, as in BM25.
-const PATH_MATCH: f64 = 6.0;
-const DEFINITION_MATCH: f64 = 5.0;
+pub(crate) const PATH_MATCH: f64 = 6.0;
+pub(crate) const DEFINITION_MATCH: f64 = 5.0;
 /// A definition whose whole name is a word of the question, as `route_request` in "fix
 /// route_request", is nearly as good as naming its file.
-const EXACT_DEFINITION: f64 = 12.0;
+pub(crate) const EXACT_DEFINITION: f64 = 12.0;
 /// Boost given to files inside caller-supplied focus paths so scoped files and their linked
 /// neighbours rank ahead of unrelated files.
-const FOCUS_BOOST: f64 = 15.0;
+pub(crate) const FOCUS_BOOST: f64 = 15.0;
 /// What a path or definition match must add to count as evidence on its own.
-const FIELD_EVIDENCE: f64 = 2.0;
-const CONTENT_WEIGHT: f64 = 2.0;
+pub(crate) const FIELD_EVIDENCE: f64 = 2.0;
+pub(crate) const CONTENT_WEIGHT: f64 = 2.0;
 /// Text alone must score this well, with BM25, to count as evidence. A rare word found once in a
 /// project of hundreds of files passes; a common word, or any word in a project of a few files,
 /// does not.
-const CONTENT_EVIDENCE: f64 = 2.0;
-const K1: f64 = 1.2;
-const B: f64 = 0.75;
+pub(crate) const CONTENT_EVIDENCE: f64 = 2.0;
+pub(crate) const K1: f64 = 1.2;
+pub(crate) const B: f64 = 0.75;
 
 /// Why a file matches, in the words an agent is told.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,13 +81,13 @@ impl Reason {
     }
 }
 
-fn is_doc_path(path_lower: &str) -> bool {
+pub(crate) fn is_doc_path(path_lower: &str) -> bool {
     path_lower
         .rsplit_once('.')
         .is_some_and(|(_, ext)| matches!(ext, "md" | "mdx" | "rst" | "adoc"))
 }
 
-fn is_noisy_test_def_name(name: &str) -> bool {
+pub(crate) fn is_noisy_test_def_name(name: &str) -> bool {
     name.starts_with("test_")
         || name.ends_with("_test")
         || (name.len() >= 28 && name.bytes().filter(|&b| b == b'_').count() >= 4)
@@ -130,7 +129,7 @@ pub(crate) fn mentions(text: &str, name: &str) -> bool {
     })
 }
 
-fn in_focus(path: &str, focus: &[String]) -> bool {
+pub(crate) fn in_focus(path: &str, focus: &[String]) -> bool {
     focus.iter().any(|entry| {
         let trimmed = entry.trim_matches('/');
         !trimmed.is_empty()

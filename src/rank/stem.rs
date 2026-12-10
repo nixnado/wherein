@@ -299,7 +299,7 @@ pub(crate) fn each_raw_bytes<'a>(token: &'a [u8], mut each: impl FnMut(&'a [u8])
 /// The identifiers in `bytes`: ASCII letters, digits and underscores, not starting with a digit.
 /// Any other byte, including every byte of a non-ASCII character, separates them.
 #[inline]
-pub(super) fn tokens_bytes(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+pub(crate) fn tokens_bytes(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
     let mut at = 0;
     std::iter::from_fn(move || {
         while at < bytes.len() && IDENT_CLASS[usize::from(bytes[at])] < 2 {
