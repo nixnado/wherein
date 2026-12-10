@@ -51,8 +51,9 @@ wherein --agent - < bug_report.txt
 | `-C, --root <dir>` | Path to the Git repository (defaults to the current directory `.`). The CLI requires a Git repository; use the Rust library with `Files::Listed` for non-Git folders. |
 | `--config <file>` | Explicit TOML config file for extra path exclusions and custom redaction rules (never auto-loaded from inside the target repository). |
 | `--agent` | Agent mode: outputs the relevance-ordered map, file outlines with line numbers, and up to 5 likely places to start with reasons. Attaches **no** file bodies (for agents that read files themselves). |
-| `--list[=<n>]` | Print up to the top `n` matching files (default `10`, omitting `0.00`-score non-matches) with their scores and reasons instead of building prompt text. Bare `--list <n>` accepts `1..=100` so queries like `--list 404 error handling` search for `"404 error handling"`. Warns on `stderr` if files were omitted past the 5,000-file cap. |
+| `--list[=<n>]` | Print up to the top `n` matching files (default `10`, omitting `0.00`-score non-matches) with their scores and reasons instead of building prompt text. Bare `--list <n>` accepts `1..=100` so queries like `--list 404 error handling` search for `"404 error handling"`. |
 | `-n, --limit <n>` | Explicit file count for `--list` mode (accepts any number and implies `--list`). |
+| `serve --stdio [--config <file>]` | Foreground NDJSON session over `stdin`/`stdout` keeping a bounded in-memory inverted index (zero disk writes, no background daemon, exits cleanly on `stdin` EOF). |
 | `--json` | Emit pretty-printed JSON instead of plain text (works with default mode, `--agent`, and `--list`). Closed pipes (for example piping `--json` into `head`) exit `0`. |
 | `--` | Treat all remaining arguments as part of the question. |
 | `-h, --help` | Print help and exit `0`. |
@@ -237,9 +238,28 @@ In this example, `"credential: key"` in a doc comment and the public AWS example
 | `1` | Runtime error (for example, directory cannot be opened, `git` not found, or not inside a Git repository). |
 | `2` | Invalid command-line arguments (unknown flag, conflicting flags such as `--agent -n 2`, `--list=0`, missing question, or non-UTF-8 arguments). |
 
-### Freshness and disk usage
+### Foreground persistent sessions (`serve --stdio`) and zero-disk freshness
 
-The CLI writes nothing to disk and keeps no index between runs. Every invocation reads the current saved files from disk (including uncommitted edits and unignored untracked files), so results are always up to date.
+Single-shot CLI invocations (`wherein ...`) are strictly stateless: they read live files directly, write nothing to disk, and spawn no background process.
+
+For coding-agent harnesses that send many questions against the same repository, spawn a foreground session directly owned by the harness:
+
+```bash
+wherein serve --stdio
+# or with an explicit startup-only config file:
+wherein serve --stdio --config ~/.config/wherein/work.toml
+```
+
+- **Protocol:** Send one JSON object per line on `stdin` (capped at `256 KiB` per line) and read one JSON response per line from `stdout`. Closing `stdin` exits cleanly with status `0`.
+  - Request fields: `root` (required), `question` (required), `mode` (`"agent"` default, `"ask"`, or `"list"`), `limit` (optional count `>= 1` for `"list"`), `json` (optional boolean), `focus` (optional array of up to `1,024` relative paths).
+  - Per-request `config_path` is rejected: pass `--config <file>` at process startup only so untrusted prompts cannot load repository-local config files.
+  - Response fields: `ok`, `stdout`, optional `summary`, `omitted_files`, `trace` (when `WHEREIN_TRACE=1`), or `error`.
+- **Freshness without disk writes:**
+  - On **macOS**, repositories within the global vnode budget (`WHEREIN_KQUEUE_BUDGET`, default `64,000` `O_EVTONLY | O_NOFOLLOW | O_CLOEXEC` descriptors) use a synchronous inline `kqueue` watcher drained before each query (~15 µs; sub-millisecond to ~6 ms warm queries up to 50k files). Above the vnode budget, `serve --stdio` falls back cleanly to parallel stat-validated reconciliation (tens to hundreds of milliseconds on large repositories).
+  - On **Linux**, `serve --stdio` uses a synchronous inline `rustix::fs::inotify` directory watcher (~10 µs drain).
+  - On **Windows**, `serve --stdio` uses parallel stat-validated reconciliation (tens to hundreds of milliseconds on large repositories).
+  - In all modes, returned excerpts and outlines are re-read from disk through a fresh confined `DirCursor` and redacted before leaving the process.
+- **Bounded memory (`WHEREIN_MAX_RAM_MIB`):** Cached repositories are kept in an in-memory LRU (up to `8` repositories, default `512 MiB` aggregate retained index + watcher heap via `WHEREIN_MAX_RAM_MIB`, never storing raw file text and never writing to disk; transient peak process RSS during parallel builds, compaction, or cold-fallback scans can temporarily reach ~3–4× retained heap). If building, reconciling, or compacting a repository would exceed the RAM budget (or `WHEREIN_MAX_RAM_MIB=0`), the session evicts older entries or transparently falls back to stateless cold scanning with identical output.
 
 ---
 
@@ -327,14 +347,16 @@ fn run_agent_session(repo: &Path) -> Result<(), wherein::Error> {
     let turn2 = ws.gather(Files::Git, "how does retry backoff work", Budget::ASK)?;
     println!("Turn 2 attached: {:?}", turn2.attached());
 
-    // Optional inspection / reset:
+    // Optional memory cap, inspection, and reset:
+    let mut bounded = Workspace::open(repo)?.with_max_memory_bytes(256 * 1024 * 1024);
+    let _bytes = bounded.memory_bytes();
     let _count = ws.cached_files();
     ws.clear();
     Ok(())
 }
 ```
 
-`Workspace` guarantees the same output as cold `wherein::gather` / `wherein::rank`, never stores raw file text in memory, and never writes anything to disk.
+`Workspace` guarantees the same output as cold `wherein::gather` / `wherein::rank`, never stores raw file text in memory, and never writes anything to disk. If `with_max_memory_bytes` is set and indexing or compacting would exceed that cap, `Workspace` drops the in-memory index and transparently falls back to stateless cold scanning.
 
 ### 3. Prioritizing specific files or folders (`gather_focused` and `rank_focused`)
 
@@ -455,6 +477,6 @@ Harnesses that also read or filter files on their own can call `wherein`'s expor
 
 ## Reminder on safety and limits
 
-- `wherein` never makes network calls and never writes an index to disk.
-- At most 5,000 files are indexed per call (prioritizing source code and balanced across folders when a repository exceeds the cap); if more eligible files exist, the map header, `Selection::omitted_files()`, `RankReport::omitted_files`, and a warning on CLI `stderr` report how many were skipped. Files larger than 256 KiB are listed without reading their contents; binary files containing a NUL byte are skipped (neither listed nor read). Every readable file up to 256 KiB is read in full while total bytes read stay within the 128 MiB budget.
+- `wherein` never makes network calls, never spawns background daemons, and never writes anything to disk — in single-shot CLI runs, foreground `serve --stdio` sessions, or the Rust library.
+- `wherein` indexes eligible files without an arbitrary small file cap (capped only by a `10,000,000`-file OOM safety ceiling). Files larger than 256 KiB are listed without reading their contents; binary files containing a NUL byte are skipped (neither listed nor read). Every readable file up to 256 KiB is read in full deterministically.
 - Credential filtering and secret redaction are best-effort pattern matching, not a security guarantee. Always review output before sending it to an external model or service.

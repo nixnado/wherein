@@ -14,41 +14,43 @@ mod query;
 mod scan;
 mod stem;
 
-use crate::index::Source;
+use crate::index::{Source, SourceIndex};
 
-pub(crate) use query::Query;
+pub(crate) use query::{MAX_TERMS, Query};
+#[cfg(test)]
+pub(crate) use scan::scan;
 pub(crate) use scan::{
-    CacheScratch, CachedScan, Hits, Scan, Scratch, defines, hits, scan, scan_for_cache,
+    CacheScratch, CachedScan, Frequencies, Hits, Scan, Scratch, defines, defines_into, hits,
+    scan_for_cache, scan_into_arena,
 };
 pub use stem::has_link;
 pub(crate) use stem::{
-    definition_bloom, each_raw_bytes, normalized_stem, stem_eq, terms_of, tokens,
+    definition_bloom, each_raw_bytes, normalized_stem, stem_eq, terms_of, tokens, tokens_bytes,
 };
 
 use graph::{active_neighbour_scores, full_neighbour_scores};
-use query::MAX_TERMS;
 
-const NAMED: f64 = 30.0;
-const NAMED_BY_FILE_NAME: f64 = 25.0;
+pub(crate) const NAMED: f64 = 30.0;
+pub(crate) const NAMED_BY_FILE_NAME: f64 = 25.0;
 /// The most a path or a definition adds for one word, when only one file has it. A word that many
 /// files have adds less, in proportion to how rare it is, as in BM25.
-const PATH_MATCH: f64 = 6.0;
-const DEFINITION_MATCH: f64 = 5.0;
+pub(crate) const PATH_MATCH: f64 = 6.0;
+pub(crate) const DEFINITION_MATCH: f64 = 5.0;
 /// A definition whose whole name is a word of the question, as `route_request` in "fix
 /// route_request", is nearly as good as naming its file.
-const EXACT_DEFINITION: f64 = 12.0;
+pub(crate) const EXACT_DEFINITION: f64 = 12.0;
 /// Boost given to files inside caller-supplied focus paths so scoped files and their linked
 /// neighbours rank ahead of unrelated files.
-const FOCUS_BOOST: f64 = 15.0;
+pub(crate) const FOCUS_BOOST: f64 = 15.0;
 /// What a path or definition match must add to count as evidence on its own.
-const FIELD_EVIDENCE: f64 = 2.0;
-const CONTENT_WEIGHT: f64 = 2.0;
+pub(crate) const FIELD_EVIDENCE: f64 = 2.0;
+pub(crate) const CONTENT_WEIGHT: f64 = 2.0;
 /// Text alone must score this well, with BM25, to count as evidence. A rare word found once in a
 /// project of hundreds of files passes; a common word, or any word in a project of a few files,
 /// does not.
-const CONTENT_EVIDENCE: f64 = 2.0;
-const K1: f64 = 1.2;
-const B: f64 = 0.75;
+pub(crate) const CONTENT_EVIDENCE: f64 = 2.0;
+pub(crate) const K1: f64 = 1.2;
+pub(crate) const B: f64 = 0.75;
 
 /// Why a file matches, in the words an agent is told.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,13 +84,13 @@ impl Reason {
     }
 }
 
-fn is_doc_path(path_lower: &str) -> bool {
+pub(crate) fn is_doc_path(path_lower: &str) -> bool {
     path_lower
         .rsplit_once('.')
         .is_some_and(|(_, ext)| matches!(ext, "md" | "mdx" | "rst" | "adoc"))
 }
 
-fn is_noisy_test_def_name(name: &str) -> bool {
+pub(crate) fn is_noisy_test_def_name(name: &str) -> bool {
     name.starts_with("test_")
         || name.ends_with("_test")
         || (name.len() >= 28 && name.bytes().filter(|&b| b == b'_').count() >= 4)
@@ -104,14 +106,35 @@ pub(crate) struct Ranking {
 
 impl Ranking {
     /// The files best first, and files that score the same in path order.
+    ///
+    /// When `sources` is already sorted by path (the normal case), only files with non-zero score
+    /// are sorted and the remaining zero-score tail is appended in linear time without string
+    /// comparisons.
     pub fn order(&self, sources: &[Source]) -> Vec<usize> {
-        let mut order: Vec<usize> = (0..sources.len()).collect();
-        order.sort_by(|&a, &b| {
-            self.rank[b]
-                .total_cmp(&self.rank[a])
-                .then_with(|| sources[a].path.cmp(&sources[b].path))
+        let mut positive: Vec<usize> = Vec::new();
+        let mut zero: Vec<usize> = Vec::new();
+        for (index, &score) in self.rank.iter().enumerate() {
+            if score > 0.0 {
+                positive.push(index);
+            } else {
+                zero.push(index);
+            }
+        }
+        let sorted_paths = sources.windows(2).all(|w| w[0].path <= w[1].path);
+        positive.sort_unstable_by(|&a, &b| {
+            self.rank[b].total_cmp(&self.rank[a]).then_with(|| {
+                if sorted_paths {
+                    a.cmp(&b)
+                } else {
+                    sources[a].path.cmp(&sources[b].path)
+                }
+            })
         });
-        order
+        if !sorted_paths {
+            zero.sort_unstable_by(|&a, &b| sources[a].path.cmp(&sources[b].path));
+        }
+        positive.extend(zero);
+        positive
     }
 }
 
@@ -130,7 +153,7 @@ pub(crate) fn mentions(text: &str, name: &str) -> bool {
     })
 }
 
-fn in_focus(path: &str, focus: &[String]) -> bool {
+pub(crate) fn in_focus(path: &str, focus: &[String]) -> bool {
     focus.iter().any(|entry| {
         let trimmed = entry.trim_matches('/');
         !trimmed.is_empty()
@@ -141,7 +164,12 @@ fn in_focus(path: &str, focus: &[String]) -> bool {
     })
 }
 
-pub(crate) fn rank_with_focus(sources: &[Source], question: &Query, focus: &[String]) -> Ranking {
+pub(crate) fn rank_with_focus(
+    indexed: &SourceIndex,
+    question: &Query,
+    focus: &[String],
+) -> Ranking {
+    let sources = &indexed.sources;
     let count = sources.len();
     let terms = question.terms.len();
 
@@ -163,10 +191,8 @@ pub(crate) fn rank_with_focus(sources: &[Source], question: &Query, focus: &[Str
         if let Some(scan) = &source.scan {
             docs += 1;
             total_len += u64::from(scan.length);
-            for (term, &freq) in scan.frequencies.as_slice().iter().enumerate() {
-                if freq > 0 {
-                    frequency_in[term] += 1;
-                }
+            for (term, _) in scan.frequencies.iter_nonzero() {
+                frequency_in[term] += 1;
             }
         }
     }
@@ -255,10 +281,7 @@ pub(crate) fn rank_with_focus(sources: &[Source], question: &Query, focus: &[Str
             let length = f64::from(scan.length);
             let mut content = 0.0;
             let mut strongest: Option<(f64, usize)> = None;
-            for (term, &frequency) in scan.frequencies.as_slice().iter().enumerate() {
-                if frequency == 0 {
-                    continue;
-                }
+            for (term, frequency) in scan.frequencies.iter_nonzero() {
                 let frequency = f64::from(frequency);
                 let part = idf[term] * frequency * (K1 + 1.0)
                     / (frequency + K1 * (1.0 - B + B * length / average));
@@ -290,9 +313,9 @@ pub(crate) fn rank_with_focus(sources: &[Source], question: &Query, focus: &[Str
     let neighbours = if active.is_empty() {
         vec![0.0; count]
     } else if active.len() * 2 < count || count < 1024 {
-        active_neighbour_scores(sources, &direct, &active)
+        active_neighbour_scores(indexed, &direct, &active)
     } else {
-        full_neighbour_scores(sources, &direct)
+        full_neighbour_scores(indexed, &direct)
     };
     let mut rank = direct;
     if !active.is_empty() {
@@ -478,24 +501,45 @@ Why does DirCursor fail when round_refund_cents runs under retry_backoff?
             ("f.rs", &["common_fn"][..], "common_fn"),
         ];
         let mut scratch = Scratch::default();
+        let mut arena = Vec::new();
         let sources: Vec<Source> = files
             .iter()
             .map(|(path, defs, body)| {
                 let names: Vec<&[u8]> = defs.iter().map(|d| d.as_bytes()).collect();
+                let (def_start, def_len) = defines_into(&names, &mut scratch, &mut arena);
+                let hits = hits(path, &names, &query, &mut scratch);
+                let (frequencies, length, id_start, id_len) =
+                    scan_into_arena(body.as_bytes(), &query, &mut scratch, &mut arena);
                 Source {
                     path: (*path).to_owned(),
                     size: body.len() as u64,
-                    defines: defines(&names, &mut scratch),
-                    hits: hits(path, &names, &query, &mut scratch),
-                    scan: Some(scan(body.as_bytes(), &query, &mut scratch)),
+                    defines: crate::index::U64Span {
+                        shard: 0,
+                        start: def_start,
+                        len: def_len,
+                    },
+                    hits,
+                    scan: Some(crate::index::ColdScan {
+                        frequencies,
+                        length,
+                        identifiers: crate::index::U64Span {
+                            shard: 0,
+                            start: id_start,
+                            len: id_len,
+                        },
+                    }),
                 }
             })
             .collect();
+        let indexed = SourceIndex {
+            sources,
+            arenas: vec![arena],
+        };
         let direct = [12.5, 0.0, 0.0, 4.25, 0.0, 0.0];
         let active = [0, 3];
         assert_eq!(
-            active_neighbour_scores(&sources, &direct, &active),
-            full_neighbour_scores(&sources, &direct)
+            active_neighbour_scores(&indexed, &direct, &active),
+            full_neighbour_scores(&indexed, &direct)
         );
     }
 
@@ -506,7 +550,7 @@ Why does DirCursor fail when round_refund_cents runs under retry_backoff?
             "tax Tax TAX tax_cents round_refund_cents round_refund_cents retryBackoff retryBackoff";
         let mut scratch = Scratch::default();
         let scanned = scan(text.as_bytes(), &query, &mut scratch);
-        assert_eq!(scanned.frequencies.as_slice(), [4, 2, 2]);
+        assert_eq!(scanned.frequencies.to_vec(), [4, 2, 2]);
         assert_eq!(scanned.length, 8);
     }
 
@@ -532,8 +576,8 @@ Why does DirCursor fail when round_refund_cents runs under retry_backoff?
             let direct = scan(corpus.as_bytes(), &query, &mut direct_scratch);
             let from_cache = cached.to_scan(&query);
             assert_eq!(
-                from_cache.frequencies.as_slice(),
-                direct.frequencies.as_slice(),
+                from_cache.frequencies.to_vec(),
+                direct.frequencies.to_vec(),
                 "{prompt}"
             );
             assert_eq!(from_cache.length, direct.length, "{prompt}");

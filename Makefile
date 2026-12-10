@@ -42,8 +42,19 @@ security: ## Run security checks (SPDX headers, unsafe-forbid, security tests, c
 	@for f in $$(find src tests -name '*.rs' | sort); do \
 		head -n 1 "$$f" | grep -q '^// SPDX-License-Identifier: Apache-2.0$$' || { echo "Missing or wrong SPDX header in $$f"; exit 1; }; \
 	done
+	@echo "==> Checking zero-disk and zero-daemon invariants in non-test src/"
+	@python3 -c 'import pathlib, re, sys; \
+exec("""\ndef strip_cfg_test(src):\n lines = src.splitlines(True)\n out, i, n = [], 0, len(lines)\n while i < n:\n  if re.match(r"\\s*#\\[cfg\\(test\\)\\]", lines[i]):\n   i += 1\n   while i < n and lines[i].lstrip().startswith("#["):\n    i += 1\n   depth = 0\n   seen_brace = False\n   while i < n:\n    ln = lines[i]\n    i += 1\n    if "{" in ln or "}" in ln:\n     depth += ln.count("{") - ln.count("}")\n     seen_brace = True\n    if seen_brace and depth <= 0:\n     break\n    if not seen_brace and ln.rstrip().endswith(";"):\n     break\n  else:\n   out.append(lines[i])\n   i += 1\n return "".join(out)\n"""); \
+pats = [r"\bfs::write\b", r"\bFile::create\b", r"\.write\(true\)", r"\.create\(true\)", r"\.create_new\(true\)", r"\.append\(true\)", r"\.truncate\(true\)", r"\bfs::rename\b", r"\bfs::create_dir", r"\bUnixListener\b", r"\bUnixStream\b", r"OFlags::(?:CREATE|WRONLY|RDWR|TRUNC|APPEND)\b"]; \
+files = [(str(p), strip_cfg_test(p.read_text())) for p in sorted(pathlib.Path("src").rglob("*.rs"))]; \
+bad = [(f, pat) for f, t in files for pat in pats if re.search(pat, t)] + [(f, m.group(0)) for f, t in files for m in re.finditer(r"Command::new\(([^;\n]+)", t) if not re.match(r"^(?:\"git\"|program\(\)|crate::git::program\(\))\)", m.group(1).strip())]; \
+sys.exit("Forbidden disk/daemon call in src/: " + str(bad)) if bad else print("zero-disk / zero-daemon check: OK")'
+	@if [ "$$(uname -s)" = "Darwin" ] && [ -x ./target/release/wherein ]; then \
+		echo "==> Checking macOS release binary links no CoreServices/CoreFoundation"; \
+		! otool -L ./target/release/wherein | grep -E 'CoreServices|CoreFoundation'; \
+	fi
 	@echo "==> Running security and redaction tests"
-	cargo test --all-features -- redact:: files:: config:: a_crafted_index a_tracked_folder_swapped workspace_rejects_folder workspace_never_exposes_credentials credentials_are_never outlines_and_reasons adversarial_inputs unignored_build file_fences_widen config_security_boundaries cli_config_flag cli_reads_multiline_prompt filename_fence_injection concurrent_folder_symlink_swap password_and_target
+	cargo test --all-features -- redact:: files:: config:: a_crafted_index a_tracked_folder_swapped workspace_rejects_folder workspace_never_exposes_credentials workspace_respects_max_memory_bytes stdio_session_ credentials_are_never outlines_and_reasons adversarial_inputs unignored_build file_fences_widen config_security_boundaries cli_config_flag cli_reads_multiline_prompt filename_fence_injection concurrent_folder_symlink_swap password_and_target
 	@if command -v cargo-audit >/dev/null 2>&1; then \
 		echo "==> Running cargo audit"; \
 		cargo audit && ./scripts/check_audit_ignores.sh; \

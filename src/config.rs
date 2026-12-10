@@ -115,6 +115,13 @@ impl Config {
     /// Loads configuration from an explicit regular file path. Refuses symlinks, pipes, devices,
     /// directories, and files larger than 64 KiB.
     pub fn from_file(path: &Path) -> Result<Self, ConfigError> {
+        let text = Self::read_file_text(path)?;
+        Self::from_toml(&text)
+    }
+
+    /// Safely reads and validates the UTF-8 text of an explicit config file (refusing symlinks,
+    /// pipes, devices, directories, and files larger than 64 KiB) without parsing it yet.
+    pub fn read_file_text(path: &Path) -> Result<String, ConfigError> {
         let metadata =
             fs::symlink_metadata(path).map_err(|error| ConfigError::Io(error.to_string()))?;
         if !metadata.is_file() {
@@ -147,11 +154,10 @@ impl Config {
         if bytes.len() as u64 > MAX_CONFIG_BYTES {
             return Err(ConfigError::TooLarge);
         }
-        let text = String::from_utf8(bytes).map_err(|_| ConfigError::Parse {
+        String::from_utf8(bytes).map_err(|_| ConfigError::Parse {
             line: 1,
             message: "config file must be valid UTF-8".to_owned(),
-        })?;
-        Self::from_toml(&text)
+        })
     }
 
     /// Parses configuration from a strict TOML-subset string.

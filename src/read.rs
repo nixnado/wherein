@@ -30,46 +30,20 @@ use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
 /// A larger file is listed but not read.
 pub(crate) const MAX_FILE_BYTES: u64 = 256 * 1024;
 
-/// Shared total-bytes read budget across parallel workers so every file up to [`MAX_FILE_BYTES`]
-/// is read in full whenever the repository's readable text fits within the total cap (128 MiB),
-/// while guaranteeing every file at least `guaranteed` bytes if a repository exceeds the cap.
-pub(crate) struct ReadBudget {
-    guaranteed: usize,
-    pool: AtomicUsize,
-}
+/// Deterministic per-file read limit: every regular file up to [`MAX_FILE_BYTES`] (256 KiB) is
+/// read in full regardless of repository size or thread scheduling order, so cold scans,
+/// `Workspace`, and `serve --stdio` sessions always produce identical rankings.
+pub(crate) struct ReadBudget;
 
 impl ReadBudget {
-    pub fn new(file_count: usize, total_cap: usize, guaranteed: usize) -> Self {
-        let reserved = file_count.saturating_mul(guaranteed).min(total_cap);
-        Self {
-            guaranteed,
-            pool: AtomicUsize::new(total_cap.saturating_sub(reserved)),
-        }
+    pub fn new(_file_count: usize, _total_cap: usize, _guaranteed: usize) -> Self {
+        Self
     }
 
-    /// Reserves up to `wanted` bytes (clamped to [`MAX_FILE_BYTES`]) for one file.
+    /// Returns the deterministic byte limit for one file (`min(wanted, MAX_FILE_BYTES)`).
+    #[inline]
     pub fn reserve(&self, wanted: usize) -> usize {
-        let wanted = wanted.min(MAX_FILE_BYTES as usize);
-        let extra = wanted.saturating_sub(self.guaranteed);
-        if extra == 0 {
-            return wanted;
-        }
-        let mut current = self.pool.load(Ordering::Relaxed);
-        loop {
-            let grant = extra.min(current);
-            if grant == 0 {
-                return self.guaranteed;
-            }
-            match self.pool.compare_exchange_weak(
-                current,
-                current - grant,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return self.guaranteed + grant,
-                Err(actual) => current = actual,
-            }
-        }
+        wanted.min(MAX_FILE_BYTES as usize)
     }
 }
 /// `CreateFileW` flag that opens a link or junction itself rather than what it points to.
@@ -84,6 +58,12 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
 /// Threads that read and index files at the same time, at most.
 const MAX_THREADS: usize = 16;
+/// Maximum concurrent filesystem I/O threads on macOS APFS to avoid kernel `open()` lock
+/// contention across high-core-count Apple Silicon machines.
+#[cfg(target_os = "macos")]
+const MAX_IO_THREADS: usize = 6;
+#[cfg(not(target_os = "macos"))]
+const MAX_IO_THREADS: usize = MAX_THREADS;
 /// Files one thread takes at a time, at most.
 const BATCH: usize = 64;
 
@@ -429,6 +409,47 @@ impl<'a> DirCursor<'a> {
             Mode::empty(),
         )
         .ok()
+    }
+
+    /// Opens a regular file inside the project root with macOS `O_EVTONLY | O_NOFOLLOW | O_NONBLOCK`
+    /// strictly through confined parent directory descriptors for zero-latency `kqueue` watching.
+    #[cfg(all(feature = "cli", target_os = "macos"))]
+    pub(crate) fn open_event_file(&mut self, path: &str) -> Option<OwnedFd> {
+        const O_EVTONLY: u32 = 0x8000;
+        let (folder, name) = split_path(path);
+        let dirfd = self.enter(folder)?;
+        let fd = rustix::fs::openat(
+            dirfd,
+            name,
+            OFlags::from_bits_retain(O_EVTONLY)
+                | OFlags::NOFOLLOW
+                | OFlags::NONBLOCK
+                | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?;
+        let stat = rustix::fs::fstat(&fd).ok()?;
+        if FileType::from_raw_mode(stat.st_mode as _) != FileType::RegularFile {
+            return None;
+        }
+        Some(fd)
+    }
+
+    /// Opens a directory inside the project root (or the root itself when `folder` is empty) with
+    /// macOS `O_EVTONLY | O_DIRECTORY | O_NOFOLLOW` strictly through confined parent descriptors.
+    #[cfg(all(feature = "cli", target_os = "macos"))]
+    pub(crate) fn open_event_dir(&mut self, folder: &str) -> Option<OwnedFd> {
+        const O_EVTONLY: u32 = 0x8000;
+        let flags = OFlags::from_bits_retain(O_EVTONLY)
+            | OFlags::DIRECTORY
+            | OFlags::NOFOLLOW
+            | OFlags::CLOEXEC;
+        if folder.is_empty() {
+            return rustix::fs::openat(self.root, ".", flags, Mode::empty()).ok();
+        }
+        let (parent, name) = split_path(folder);
+        let dirfd = self.enter(parent)?;
+        rustix::fs::openat(dirfd, name, flags, Mode::empty()).ok()
     }
 
     /// Reads up to `budget.reserve(size)` bytes of a regular file inside the project into `bytes`.
@@ -781,9 +802,28 @@ pub(crate) fn parallel_filter_map_indexed<T: Sync, S, R: Send>(
     state: impl Fn() -> S + Sync,
     work: impl Fn(&mut S, usize, &T) -> Option<R> + Sync,
 ) -> Vec<R> {
+    parallel_filter_map_capped(items, MAX_THREADS, state, work)
+}
+
+/// Like [`parallel_filter_map_indexed`], capped at [`MAX_IO_THREADS`] to avoid macOS APFS `open()`
+/// lock contention on high-core-count machines during filesystem-heavy sweeps.
+pub(crate) fn parallel_filter_map_io<T: Sync, S, R: Send>(
+    items: &[T],
+    state: impl Fn() -> S + Sync,
+    work: impl Fn(&mut S, usize, &T) -> Option<R> + Sync,
+) -> Vec<R> {
+    parallel_filter_map_capped(items, MAX_IO_THREADS, state, work)
+}
+
+fn parallel_filter_map_capped<T: Sync, S, R: Send>(
+    items: &[T],
+    max_threads: usize,
+    state: impl Fn() -> S + Sync,
+    work: impl Fn(&mut S, usize, &T) -> Option<R> + Sync,
+) -> Vec<R> {
     let threads = thread::available_parallelism()
         .map_or(1, NonZeroUsize::get)
-        .min(MAX_THREADS)
+        .min(max_threads)
         .min(items.len().div_ceil(4));
     if threads <= 1 {
         let mut state = state();
@@ -850,6 +890,92 @@ pub(crate) fn parallel_filter_map_indexed<T: Sync, S, R: Send>(
     out
 }
 
+/// Like [`parallel_filter_map_io`], but gives each worker thread its own shard index (`u16`) and
+/// persistent arena `A` (e.g. a contiguous `Vec<u64>`), returning `(results, arenas)` in order.
+pub(crate) fn parallel_filter_map_io_with_arenas<T: Sync, S, A: Send + Default, R: Send>(
+    items: &[T],
+    state: impl Fn() -> (S, A) + Sync,
+    work: impl Fn(&mut S, &mut A, u16, usize, &T) -> Option<R> + Sync,
+) -> (Vec<R>, Vec<A>) {
+    let threads = thread::available_parallelism()
+        .map_or(1, NonZeroUsize::get)
+        .min(MAX_IO_THREADS)
+        .min(items.len().div_ceil(4));
+    if threads <= 1 {
+        let (mut state, mut arena) = state();
+        let results: Vec<R> = items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| work(&mut state, &mut arena, 0, index, item))
+            .collect();
+        return (results, vec![arena]);
+    }
+    let total = items.len();
+    let next = AtomicUsize::new(0);
+    let worker = |shard: u16| {
+        let (mut state, mut arena) = state();
+        let mut chunks: Vec<(usize, Vec<R>)> = Vec::new();
+        loop {
+            let mut cur = next.load(Ordering::Relaxed);
+            let (start, end) = loop {
+                if cur >= total {
+                    return (shard, chunks, arena);
+                }
+                let remaining = total - cur;
+                let chunk = (remaining / (threads * 4)).clamp(4, BATCH).min(remaining);
+                let target = cur + chunk;
+                match next.compare_exchange_weak(cur, target, Ordering::Relaxed, Ordering::Relaxed)
+                {
+                    Ok(_) => break (cur, target),
+                    Err(actual) => cur = actual,
+                }
+            };
+            let mut chunk_out = Vec::with_capacity(end - start);
+            for (offset, item) in items[start..end].iter().enumerate() {
+                if let Some(value) = work(&mut state, &mut arena, shard, start + offset, item) {
+                    chunk_out.push(value);
+                }
+            }
+            if !chunk_out.is_empty() {
+                chunks.push((start, chunk_out));
+            }
+        }
+    };
+    let mut all_chunks: Vec<(usize, Vec<R>)> = Vec::new();
+    let mut shard_arenas: Vec<(u16, A)> = Vec::with_capacity(threads);
+    thread::scope(|scope| {
+        let helpers: Vec<_> = (1..threads)
+            .filter_map(|i| {
+                let shard = i as u16;
+                thread::Builder::new()
+                    .spawn_scoped(scope, move || worker(shard))
+                    .ok()
+            })
+            .collect();
+        let (s0, chunks0, arena0) = worker(0);
+        all_chunks.extend(chunks0);
+        shard_arenas.push((s0, arena0));
+        for helper in helpers {
+            let (shard, done, arena) = helper
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            all_chunks.extend(done);
+            shard_arenas.push((shard, arena));
+        }
+    });
+    let mut arenas: Vec<A> = (0..threads).map(|_| A::default()).collect();
+    for (shard, arena) in shard_arenas {
+        arenas[usize::from(shard)] = arena;
+    }
+    all_chunks.sort_unstable_by_key(|(start, _)| *start);
+    let total_out: usize = all_chunks.iter().map(|(_, chunk)| chunk.len()).sum();
+    let mut out = Vec::with_capacity(total_out);
+    for (_, mut chunk) in all_chunks {
+        out.append(&mut chunk);
+    }
+    (out, arenas)
+}
+
 /// `work` done for every item (with its index), on up to [`MAX_THREADS`] threads, with the
 /// results in the order of `items`. Each thread keeps its own `state`, such as buffers it reuses.
 pub(crate) fn parallel_indexed<T: Sync, S, R: Send>(
@@ -858,6 +984,17 @@ pub(crate) fn parallel_indexed<T: Sync, S, R: Send>(
     work: impl Fn(&mut S, usize, &T) -> R + Sync,
 ) -> Vec<R> {
     parallel_filter_map_indexed(items, state, |state, index, item| {
+        Some(work(state, index, item))
+    })
+}
+
+/// Like [`parallel_indexed`], capped at [`MAX_IO_THREADS`] for filesystem-heavy sweeps.
+pub(crate) fn parallel_indexed_io<T: Sync, S, R: Send>(
+    items: &[T],
+    state: impl Fn() -> S + Sync,
+    work: impl Fn(&mut S, usize, &T) -> R + Sync,
+) -> Vec<R> {
+    parallel_filter_map_io(items, state, |state, index, item| {
         Some(work(state, index, item))
     })
 }

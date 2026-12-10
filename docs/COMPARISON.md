@@ -9,7 +9,7 @@ Nothing here is meant to put other tools down. Several of these tools do things 
 All `wherein` timings below use the **default configuration** (no `--config` file; built-in filters and 34 redaction rules) with cold process starts and files warm in the OS page cache (best of 15 runs; medians are also printed by the scripts). Explicit `--config` overrides are documented with examples in [docs/USAGE.md](USAGE.md).
 
 What you can reproduce directly from this repository:
-- **Synthetic 5k and 2k-dense benchmarks (both ASK and `--agent`) + self-repo Q1 (macOS and Linux via Podman):** [`scripts/bench.py`](https://github.com/nixnado/wherein/blob/main/scripts/bench.py) (`python3 scripts/bench.py --runs 15 --self-repo .`, plus the Podman command in the script docstring).
+- **Synthetic 5k, 2k-dense, and 50k benchmarks (ASK, `--agent`, and optional foreground `serve --stdio`) + self-repo Q1 (macOS and Linux via Podman):** [`scripts/bench.py`](https://github.com/nixnado/wherein/blob/main/scripts/bench.py) (`python3 scripts/bench.py --runs 15 --self-repo .`, plus `--with-50k --with-stdio` for the 50,000-file tier and foreground `serve --stdio` runs, and the Podman command in the script docstring).
 - **Multi-turn `Workspace` warm-query timings (both repeated Q1 and distinct follow-up Q2) and cold-vs-warm identity check:** [`examples/bench_workspace.rs`](https://github.com/nixnado/wherein/blob/main/examples/bench_workspace.rs) (`cargo run --release --example bench_workspace -- /tmp/wherein-bench-5k /tmp/wherein-bench-2k-dense`).
 - **Historical external-tool snapshot (`probe`, `repomix`, `gitingest`, `files-to-prompt`) and the 6-query self-repo snapshot:** measured in an earlier local snapshot when those external tools were installed alongside `wherein` at a 24-file repo state. They are not run automatically by `scripts/bench.py`, and are kept clearly separated from the current 45-file `wherein` measurements below.
 
@@ -144,8 +144,60 @@ In multi-turn Rust library sessions (`wherein::Workspace`, reproducible via `exa
 **Takeaway at 5,000 files:**
 - Whole-repo packers (`repomix`, `gitingest`, `files-to-prompt`) are not built to answer a question over a 5,000-file codebase without manual path filters; they emit 8.3M to 12.5M tokens.
 - `probe` shone in output precision on this benchmark: it located the exact 4-line AST function in `127 tokens` (`290 ms` on macOS, `768 ms` on Linux).
-- `ripgrep` was fastest when you already know the exact regex to search for, and has no 5,000-file cap.
+- `ripgrep` was fastest when you already know the exact regex to search for on cold single-shot scans of repos up to 5,000 files.
 - `wherein` ran in `28.5 ms` cold-process on Linux (`54.4 ms` on macOS) while returning a budgeted map, ranked starting points, and redacted excerpts.
+
+### 3b. Capless scaling (220 to 50,000 files), `Workspace`, and foreground `serve --stdio`
+
+Removing the earlier 5,000-file cap while keeping **zero disk writes and zero background daemons** gives 100% file coverage across large repositories in stateless cold CLI runs, 5× to 20× speedups in stat-validated `Workspace` sessions, and sub-millisecond to ~6 ms queries in foreground `wherein serve --stdio` sessions (with byte-for-byte cold parity).
+
+Measured on macOS (Apple M4 Max, `rustc 1.100.1`, **default configuration**, warm OS page cache, best and median of 15 runs; `serve --stdio` responses verified byte-for-byte identical to stateless cold CLI on every run):
+
+| Public repository | Indexed files (`v0.1.0` omitted) | `rg -i -l` best (med) | `v0.1.0` `--agent` best (med) | Cold `--agent` best (med) | Cold `ASK` best (med) | Cold Peak RSS | Output bytes (`--agent` / `ASK`, ~tok) | `serve --stdio` best (med) | Session RAM |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `BurntSushi/ripgrep` | `220` (`0`) | `8.8 ms` (`9.8`) | `8.2 ms` (`8.5`) | `7.6 ms` (`7.9`) | `8.7 ms` (`8.9`) | `6.8 MiB` | `3,409` (~852) / `14,897` (~3,724) | `0.30 ms` (`0.34`) | `1.2 MiB` |
+| `synth-2k-dense` (`39.6 MiB`) | `2,000` (`0`) | `29.6 ms` (`31.5`) | `37.5 ms` (`38.6`) | `34.7 ms` (`35.4`) | `34.8 ms` (`35.4`) | `16.8 MiB` | `3,088` (~772) / `5,311` (~1,327) | `0.29 ms` (`0.32`) | `27.1 MiB` |
+| `synth-5k` (`46.9 MiB`) | `5,000` (`0`) | `59.5 ms` (`61.9`) | `67.1 ms` (`68.5`) | `53.2 ms` (`54.6`) | `55.3 ms` (`56.1`) | `12.0 MiB` | `2,873` (~718) / `9,693` (~2,423) | `0.14 ms` (`0.17`) | `12.8 MiB` |
+| `vercel/next.js` (shallow) | `34,893` (`30,547`*) | `1,272.8 ms` (`1,574.1`) | `471.7 ms`* (`496.0`) | `1,310.6 ms` (`1,688.5`) | `1,378.0 ms` (`1,893.0`) | `66.5 MiB` | `3,476` (~869) / `15,244` (~3,811) | `5.75 ms` (`5.81`) | `26.7 MiB` |
+| `synth-50k` (`239.6 MiB`) | `50,000` (`45,000`*) | `2,323.0 ms` (`2,739.4`) | `244.4 ms`* (`394.1`) | `971.2 ms` (`1,061.9`)** | `1,045.9 ms` (`1,133.1`)** | `58.3 MiB` | `3,308` (~827) / `9,803` (~2,450) | `0.23 ms` (`0.29`)** | `65.5 MiB` |
+
+*\*On `vercel/next.js` and `synth-50k`, `v0.1.0` stopped at its 5,000-file cap (omitting `30,547` and `45,000` files respectively); the new CLI indexes all `34,893` and `50,000` eligible files with `0` omissions.*
+*\*\*Reproducible directly via `python3 scripts/bench.py --runs 15 --with-50k --with-stdio --self-repo .` (where `rg -i -c` on `synth-50k` took `1,633.0 ms` best / `2,040.1 ms` med, and `self-repo` at 49 files took `7.89 ms` best / `8.22 ms` med `--agent`, `11.72 ms` / `12.23 ms` ASK, `8.34 ms` / `9.34 ms` `--list 5`).*
+
+**In-process `Workspace` (`examples/bench_workspace.rs`, best of 15 runs, `identical: true`, zero disk writes):**
+
+| Repository | Files | Cold `gather` | Warm (`Files::Git`, Q1) | Warm (`Files::Git`, Q2) | Warm (`Files::Listed`, Q2) | Index RAM (`memory_bytes`) |
+|---|---:|---:|---:|---:|---:|---:|
+| `synth-2k-dense` | `2,000` | `28.08 ms` | `5.19 ms` | `6.13 ms` (med `6.38`) | `3.88 ms` (med `4.04`) | `27.1 MiB` |
+| `synth-5k` | `5,000` | `44.85 ms` | `7.55 ms` | `8.05 ms` (med `8.49`) | `4.34 ms` (med `4.53`) | `12.8 MiB` |
+| `synth-50k` | `50,000` | `988.21 ms` | `77.18 ms` | `82.01 ms` (med `83.26`) | `48.79 ms` (med `50.37`) | `65.5 MiB` |
+
+### 3c. Performance-attribution breakdown
+
+To separate where each speedup and memory reduction comes from (all measured on the same Apple M4 Max, default configuration, warm OS page cache, 15 runs):
+
+1. **Cold single-shot CLI gains (stateless, zero disk writes):**
+   - **macOS APFS I/O thread cap (`MAX_IO_THREADS = 6`) + per-worker contiguous `u64` arenas + sparse `Frequencies`:** cuts `synth-5k` cold `--agent` from `67.1 ms` (`v0.1.0`) to `53.2 ms` (`-21%`), `synth-2k-dense` from `37.5 ms` to `34.7 ms`, and `BurntSushi/ripgrep` from `8.2 ms` to `7.6 ms`. On `synth-50k` (50,000 files), cold `wherein --agent` (`971.2 ms`, `58.3 MiB` RSS) finishes faster than `rg -i -c` (`1,633.0 ms`) and `rg -i -l` (`2,323.0 ms`) while indexing 100% of files.
+   - **Unified compact radix definition table (`src/rank/graph.rs`):** replacing the transient `candidates: FxHashMap` in `active_neighbour_scores` with the 16-byte/definition radix table (only `1..=4`-owner definitions) eliminated **321 MiB** of peak graph RAM on a 97,000-file shallow checkout of `torvalds/linux` (`667 MiB` down to `346 MiB` prior to arena savings) while keeping exact ascending-slot float summation order.
+   - **Overlapped `git ls-files --others` above 8,000 tracked files (`src/git.rs`) + fast tracked/untracked merge (`src/index.rs`):** avoids running the serial single-threaded directory probe before parallel file indexing starts on large repos.
+2. **In-memory inverted index + CSR link graph vs. per-file scan (`serve --stdio` with `WHEREIN_KQUEUE_BUDGET=0`, stat fallback):**
+   - Holding process spawn (`0` `posix_spawn`) and stat validation constant, replacing per-file scans with the compact in-memory SoA inverted index and CSR link graph (`src/inv_index.rs`, `~0.8–1.3 KiB/file`) cuts median query latency by **2.1× to 11.8×** across repositories (`54.6 ms -> 8.37 ms` on `synth-5k`, `1,688.5 ms -> 813.1 ms` on `vercel/next.js`, `1,537.7 ms -> 129.9 ms` on `synth-50k`), and produces the same `5×–20×` speedup in `Workspace`.
+3. **Synchronous inline OS watcher (`kqueue` `O_EVTONLY` ~15 µs drain vs. stat fallback):**
+   - Measuring `serve --stdio` with `WHEREIN_KQUEUE_BUDGET=0` (stat fallback) vs. default `kqueue` (same binary, same inverted index, same zero-spawn stdin/stdout pipe) isolates the exact watcher contribution:
+
+| Public repository | Cold CLI `--agent` (med) | `serve --stdio` `stat` fallback (med) | `serve --stdio` `kqueue` (med) | Inverted index + zero-spawn gain | Inline `kqueue` gain over `stat` | Total `stdio` vs. cold CLI |
+|---|---:|---:|---:|---:|---:|---:|
+| `BurntSushi/ripgrep` (220 files) | `7.87 ms` | `2.03 ms` | `0.34 ms` | `3.9×` | `5.9×` | `23×` |
+| `synth-2k-dense` (2,000 files) | `35.35 ms` | `5.47 ms` | `0.32 ms` | `6.5×` | `17.1×` | `110×` |
+| `synth-5k` (5,000 files) | `54.58 ms` | `8.37 ms` | `0.17 ms` | `6.5×` | `50.4×` | `329×` |
+| `vercel/next.js` (34,893 files) | `1,688.50 ms` | `813.13 ms` | `5.81 ms` | `2.1×` | `140.0×` | `291×` |
+| `synth-50k` (50,000 files) | `1,537.73 ms` | `129.92 ms` | `1.07 ms` (`0.29 ms`*) | `11.8×` | `121×`–`448×` | `1,436×`+ |
+
+*\*`0.29 ms` median in `scripts/bench.py --with-stdio`; `1.07 ms` median in the standalone 15-run comparison harness with `WHEREIN_TRACE=1`.*
+
+**Honest notes on trade-offs and memory bounds:**
+- **First-query build cost in `serve --stdio`:** Because nothing is persisted to disk, the first query against a repository in a new `serve --stdio` session pays a one-time in-memory index + watcher open cost (`11.9 ms` on `ripgrep`, `139 ms` on `synth-5k`, `2.7 s` on `vercel/next.js`). Every subsequent query in the session on the OS-watcher tier (`kqueue`/`inotify`) runs in `0.14–5.8 ms` while picking up live edits, renames, deletions, `.gitignore` changes, and symlink swaps immediately; on the stat fallback tier (Windows, or macOS repos above `WHEREIN_KQUEUE_BUDGET`), warm queries take tens to hundreds of milliseconds as shown in the ablation table above.
+- **Explicit RAM cap with cold fallback:** `Workspace::with_max_memory_bytes` and `WHEREIN_MAX_RAM_MIB` (default `512 MiB` aggregate across up to `8` LRU repos in `serve --stdio`) bound retained index heap (transient peak process RSS during parallel builds/compaction can temporarily reach ~3–4× retained heap). Builds, reconciles, and compactions abort early if memory would exceed the budget and fall back transparently to stateless cold scans with identical output. Repositories above macOS's `WHEREIN_KQUEUE_BUDGET` (`64,000` vnodes) fall back cleanly to parallel stat-validated reconciliation.
 
 ---
 
@@ -204,13 +256,13 @@ Comparing `wherein --agent` against interactive coding agents (such as Claude Co
 - **Turn-0 discovery / pre-fetch hook for agent harnesses:** `wherein --agent` works best as a deterministic first hop (`6 to 20 ms`, `~800 to 950 tokens`, zero LLM round-trips). It is especially effective in custom coding-agent harnesses, CI PR-review bots, automated issue triage, and stateless subagents that do not carry a persistent session or a hand-maintained `AGENTS.md`.
 - **One-shot context for models without file tools (`ASK` mode):** When a model cannot run shell or file tools itself, `ASK` mode produces a prompt-cache-stable project map plus line-numbered, secret-redacted excerpts in ~2k to 3.7k tokens.
 - **Safety boundary for untrusted repositories:** Embedded as a Rust library (`wherein::Workspace` for sub-20 ms stat-validated warm turns) or called as a CLI subprocess, `wherein` enforces symlink/FIFO confinement, credential-file filtering, 34-rule in-place redaction, control/Unicode-Tag stripping, and fence widening before any repository bytes enter the prompt.
-- **What `wherein` does not replace:** Once an agent knows the exact symbol or pattern it wants, `ripgrep` (`rg`) is faster for exact regex search and has no 5,000-file cap. When exact syntax-tree call graphs or type resolution are required, AST/LSP tools (`probe`, tree-sitter, language servers) are the right fit. And an interactive coding agent still reads the actual files directly before making edits: `wherein` narrows the search space quickly and safely; it does not replace reading the code.
+- **What `wherein` does not replace:** Once an agent knows the exact regex or literal string it wants inside a known file or subtree, `ripgrep` (`rg`) is the right tool for exact line-by-line regex search. When exact syntax-tree call graphs or type resolution are required, AST/LSP tools (`probe`, tree-sitter, language servers) are the right fit. And an interactive coding agent still reads the actual files directly before making edits: `wherein` narrows the search space quickly and safely; it does not replace reading the code.
 
 ### C. When to choose which tool
 
 | If your workflow needs... | Best fit |
 |---|---|
-| Exact regex or literal string search at maximum speed (including repos well past 5,000 files) | **`ripgrep` (`rg`)** |
+| Exact regex or literal string search with line-by-line matches | **`ripgrep` (`rg`)** |
 | AST-accurate function/class extraction and boolean query syntax (`A AND B NOT C`) | **`probe`** |
 | Packing an entire small repo (or remote GitHub URL) into one prompt with token counts and tree-sitter compression | **`repomix`** |
 | Quick whole-repo prompt digest from a GitHub URL in Python | **`gitingest`** |

@@ -59,9 +59,15 @@ mod excerpt;
 mod files;
 mod git;
 mod index;
+mod inv_index;
 mod rank;
 mod read;
 pub mod redact;
+#[cfg(feature = "cli")]
+#[doc(hidden)]
+pub mod stdio;
+#[cfg(all(feature = "cli", unix))]
+mod watch;
 mod workspace;
 
 use std::{fmt, fs, path::Path};
@@ -143,14 +149,14 @@ pub struct Ranked {
 }
 
 /// The ranked files of a project together with how many eligible files were omitted past the
-/// 5,000-file indexing cap.
+/// indexing cap.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct RankReport {
     /// All indexed files ordered best first.
     pub files: Vec<Ranked>,
-    /// How many eligible project files were skipped because the repository exceeded the 5,000-file
-    /// indexing cap. Zero when every eligible file was indexed.
+    /// How many eligible project files were skipped because the repository exceeded the indexing
+    /// cap. Zero when every eligible file was indexed.
     #[cfg_attr(feature = "serde", serde(skip_serializing_if = "is_zero"))]
     pub omitted_files: usize,
 }
@@ -174,6 +180,24 @@ fn is_zero(value: &usize) -> bool {
 }
 
 impl Selection {
+    pub(crate) fn from_parts(
+        text: String,
+        map_bytes: usize,
+        attached: Vec<Attached>,
+        files: Vec<String>,
+        seeds: Vec<Seed>,
+        omitted_files: usize,
+    ) -> Self {
+        Self {
+            text,
+            map_bytes,
+            attached,
+            files,
+            seeds,
+            omitted_files,
+        }
+    }
+
     /// The text to put in front of the model. Empty when the project has no files.
     pub fn text(&self) -> &str {
         &self.text
@@ -199,8 +223,8 @@ impl Selection {
         &self.seeds
     }
 
-    /// How many eligible project files were skipped because the repository exceeded the 5,000-file
-    /// indexing cap. Zero when every eligible file was indexed.
+    /// How many eligible project files were skipped because the repository exceeded the indexing
+    /// cap. Zero when every eligible file was indexed.
     pub fn omitted_files(&self) -> usize {
         self.omitted_files
     }
@@ -325,10 +349,11 @@ pub fn rank_report_with_config(
     config: &Config,
 ) -> Result<RankReport, Error> {
     let root = fs::canonicalize(root).map_err(|_| Error::Root)?;
-    let (query, sources, omitted_files) = index::load_with_config(&root, files, question, config)?;
-    let ranking = rank::rank_with_focus(&sources, &query, focus);
+    let (query, indexed, omitted_files) = index::load_with_config(&root, files, question, config)?;
+    let ranking = rank::rank_with_focus(&indexed, &query, focus);
+    let sources = &indexed.sources;
     let files = ranking
-        .order(&sources)
+        .order(sources)
         .into_iter()
         .map(|index| Ranked {
             path: sources[index].path.clone(),

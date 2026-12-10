@@ -22,12 +22,12 @@ use crate::{
     read::{open_read, open_read_under, parallel},
 };
 
-/// A larger index is left to Git.
-const MAX_INDEX_BYTES: u64 = 256 * 1024 * 1024;
+/// A larger index is left to Git (1 GiB supports ~8M+ tracked files).
+const MAX_INDEX_BYTES: u64 = 1024 * 1024 * 1024;
 /// A larger Git config or ignore file is left to Git instead of read into memory.
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 /// Maximum directories visited by the native untracked probe before deferring to Git.
-const MAX_PROBE_DIRS: usize = 4096;
+const MAX_PROBE_DIRS: usize = 262_144;
 /// Minimum encoded size of one Git index entry (fixed header + NUL), used to bound preallocation.
 const MIN_INDEX_ENTRY_BYTES: usize = 63;
 /// The length of the checksum that ends an index of a SHA-1 repository.
@@ -54,7 +54,7 @@ const LOCATION_SETTINGS: &[&str] = &[
 ///   and antivirus-scan overhead (~15 ms extra per invocation).
 ///
 /// When `PATH` resolves to one of those wrappers, the underlying `git` binary is run directly.
-fn program() -> PathBuf {
+pub(crate) fn program() -> PathBuf {
     #[cfg(target_os = "macos")]
     {
         let first = env::var_os("PATH").and_then(|paths| {
@@ -191,8 +191,12 @@ impl Listing {
         let Some(info) = tracked_inner(root, is_canonical) else {
             return Ok(None);
         };
+        // On small/medium repos, a fast native tree probe avoids spawning `git ls-files --others`
+        // when the working tree has no untracked files. On large repos (> 8,000 tracked files),
+        // spawn `git` immediately so its directory walk overlaps with multi-threaded file indexing.
         if info.at_repo_top
             && !info.files.is_empty()
+            && info.files.len() <= 8_000
             && untracked_is_empty(&info.root, &info.common_dir, &info.files)
         {
             return Ok(Some(Self {
@@ -327,7 +331,7 @@ fn tracked_inner(root: &Path, is_canonical: bool) -> Option<TrackedInfo> {
     let hint = usize::try_from(count_hint(&bytes))
         .unwrap_or(0)
         .min(max_possible)
-        .min(MAX_LISTED * 4);
+        .min(MAX_LISTED);
     let mut files = Vec::with_capacity(hint);
     each_entry(&bytes, |path| {
         if let Some(path) = path.strip_prefix(under.as_bytes())
@@ -670,6 +674,28 @@ fn untracked_is_empty(root: &Path, git_dir: &Path, tracked: &[String]) -> bool {
         }
     }
     !abort.load(Ordering::Relaxed)
+}
+
+/// Resolves `(git_dir, common_dir)` for canonical `root`, supporting standard repositories,
+/// linked `git worktree` checkouts, submodules (`.git` file with `gitdir:`), and subdirectories.
+#[cfg(all(feature = "cli", unix))]
+pub(crate) fn git_dirs(canonical_root: &Path) -> Option<(PathBuf, PathBuf)> {
+    let (_top, raw_git) = repository(canonical_root)?;
+    let git_dir = fs::canonicalize(&raw_git).ok()?;
+    if !git_dir.is_dir() {
+        return None;
+    }
+    let common_dir = match read_small(&git_dir.join("commondir")) {
+        Some(rel) => {
+            let joined = git_dir.join(rel.trim());
+            fs::canonicalize(&joined).ok()?
+        }
+        None => git_dir.clone(),
+    };
+    if !common_dir.is_dir() {
+        return None;
+    }
+    Some((git_dir, common_dir))
 }
 
 /// The top of the work tree that holds `root` and its Git folder, found as Git finds them: the

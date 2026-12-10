@@ -9,7 +9,7 @@ use crate::{
     Attached, Budget, Config, Seed, Selection, Shown,
     definitions::{Definition, definitions},
     excerpt,
-    index::Source,
+    index::{Source, SourceIndex},
     rank,
     read::RootDir,
 };
@@ -27,16 +27,17 @@ const REPLY_NOTE: &str = "Only the files marked FILE below were read, some of th
 pub(crate) fn build_with_config(
     root: &Path,
     asked: &rank::Query,
-    sources: &[Source],
+    indexed: &SourceIndex,
     focus: &[String],
     budget: Budget,
     config: &Config,
     omitted_files: usize,
 ) -> Selection {
+    let sources = &indexed.sources;
     if sources.is_empty() {
         return Selection::default();
     }
-    let ranking = rank::rank_with_focus(sources, asked, focus);
+    let ranking = rank::rank_with_focus(indexed, asked, focus);
     let order = ranking.order(sources);
 
     let mut text = String::from(PREAMBLE);
@@ -223,9 +224,10 @@ fn map_text(
     } = options;
     let mut text = if omitted_files > 0 {
         format!(
-            "Project map: {} of {} files ({omitted_files} files past the 5,000-file cap were not indexed).{}\n",
+            "Project map: {} of {} files ({omitted_files} files past the {}-file cap were not indexed).{}\n",
             order.len(),
             order.len() + omitted_files,
+            crate::files::MAX_LISTED,
             if outlined > 0 {
                 " Most relevant to the question first, then what the most relevant files define and the line each starts on."
             } else {
@@ -249,26 +251,30 @@ fn map_text(
         // Large-repo ASK mode: summarize by folder in deterministic alphabetical order so the
         // entire project layout fits in the map (instead of showing only the first ~50 files of
         // one folder) while remaining 100% question-independent for LLM prompt-prefix caching.
-        let mut folders: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        let mut folders: BTreeMap<&str, (usize, [&str; 3])> = BTreeMap::new();
         for &index in order {
             let path = sources[index].path.as_str();
             let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
-            folders.entry(dir).or_default().push(name);
+            let entry = folders.entry(dir).or_insert((0, [""; 3]));
+            if entry.0 < 3 {
+                entry.1[entry.0] = name;
+            }
+            entry.0 += 1;
         }
         let mut shown_dirs = 0usize;
         let mut shown_files = 0usize;
-        for (dir, files) in &folders {
-            let sample_count = files.len().min(3);
+        for (dir, &(count, sample_names)) in &folders {
+            let sample_count = count.min(3);
             let mut sample = String::new();
-            for (i, name) in files.iter().take(sample_count).enumerate() {
+            for (i, name) in sample_names.iter().take(sample_count).enumerate() {
                 if i > 0 {
                     sample.push_str(", ");
                 }
                 sample.push_str(name);
             }
-            let unit = if files.len() == 1 { "file" } else { "files" };
-            if files.len() > sample_count {
-                let extra = files.len() - sample_count;
+            let unit = if count == 1 { "file" } else { "files" };
+            if count > sample_count {
+                let extra = count - sample_count;
                 sample.push_str(&format!(", and {extra} more files"));
             }
             let prefix = if dir.is_empty() {
@@ -276,13 +282,13 @@ fn map_text(
             } else {
                 format!("{dir}/")
             };
-            let line = format!("{prefix} ({} {unit}: {sample})\n", files.len());
+            let line = format!("{prefix} ({count} {unit}: {sample})\n");
             if text.len() + line.len() + 48 > paths_limit {
                 break;
             }
             text.push_str(&line);
             shown_dirs += 1;
-            shown_files += files.len();
+            shown_files += count;
         }
         if shown_dirs < folders.len() {
             text.push_str(&format!(
@@ -331,7 +337,7 @@ fn map_text(
 /// Picks a deterministic bracket fence width (`>= 3`) strictly wider than any `<+FILE ` or
 /// `<+END FILE` sequence inside `body` AND strictly wider than any run of `<` or `>` inside
 /// `path`, so neither file contents nor adversarial file names can close or forge a file boundary.
-fn fence_for_file(path: &str, body: &str) -> usize {
+pub(crate) fn fence_for_file(path: &str, body: &str) -> usize {
     let mut width = fence_for(body);
     let bytes = path.as_bytes();
     let mut i = 0;
@@ -420,7 +426,7 @@ fn is_stripped_char(character: char, keep_whitespace: bool) -> bool {
 /// Strips ANSI escape sequences (CSI/OSC), control characters, Unicode Tag smuggling, and Bidi
 /// override controls before secret redaction so hidden payloads cannot pollute output or break
 /// word boundaries around secrets.
-fn strip_controls(text: &str, keep_whitespace: bool) -> std::borrow::Cow<'_, str> {
+pub(crate) fn strip_controls(text: &str, keep_whitespace: bool) -> std::borrow::Cow<'_, str> {
     let needs_strip = text.bytes().any(|byte| {
         if keep_whitespace && matches!(byte, b'\n' | b'\t') {
             return false;

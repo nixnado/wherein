@@ -13,7 +13,7 @@ use super::stem::{
 };
 
 const MAX_QUERY_CHARS: usize = 16_000;
-pub(super) const MAX_TERMS: usize = 32;
+pub(crate) const MAX_TERMS: usize = 32;
 
 /// Words that say what a person wants rather than what the project holds.
 const STOP_WORDS: &[&str] = &[
@@ -184,7 +184,7 @@ pub(crate) struct Query {
     pub(super) len3_mask: u32,
     /// Precomputed 64-bit hashes of each normalized query term, for O(log N) lookup in
     /// [`crate::Workspace`]'s cached term-frequency tables.
-    pub(super) term_hashes: [u64; MAX_TERMS],
+    pub(crate) term_hashes: [u64; MAX_TERMS],
     /// 256-bit bloom filter of query terms' 3-byte lowercase prefixes, letting [`crate::Workspace`]
     /// skip scanning a cached file's definitions in four bitwise ops when no definition can match.
     pub(crate) prefix_bloom: [u64; 4],

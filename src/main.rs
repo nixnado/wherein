@@ -21,10 +21,11 @@ const USAGE: &str = "\
 wherein: find the files of a project that a question is about
 
 Usage: wherein [options] [<question>... | -]
+       wherein serve --stdio [--config <file>]
 
 Prints the text to put in front of a language model: a map of the project with what its files
 define and, within a budget, the parts of the best-matching files. Files that usually hold
-credentials are never read, and credential-shaped values are replaced.
+credentials are never read, and credential-shaped values are replaced. Nothing is written to disk.
 
 Multi-line prompts, stack traces, or pasted source code can be passed as arguments or piped on
 stdin (retaining up to 64 KiB: the full input, or 32 KiB head + 32 KiB tail of longer logs,
@@ -44,6 +45,11 @@ Options:
       --json           Print JSON instead of text
   -h, --help           Print this help
   -V, --version        Print the version
+
+Persistent session:
+  wherein serve --stdio [--config <file>]
+                       Foreground NDJSON session over stdin/stdout keeping a bounded in-memory
+                       index (zero disk writes, exits on stdin EOF)
 
 Config file keys (all optional arrays of strings, passed explicitly via --config):
   ignore_paths    = [\"generated/\", \"fixtures/big.json\"]
@@ -172,6 +178,30 @@ fn parse(mut given: impl Iterator<Item = String>) -> Result<Option<Arguments>, S
     Ok(Some(arguments))
 }
 
+fn parse_serve(args: &[String]) -> Result<Option<Option<PathBuf>>, String> {
+    let mut stdio = false;
+    let mut config: Option<PathBuf> = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                return Ok(None);
+            }
+            "--stdio" => stdio = true,
+            "--config" => {
+                let file = iter.next().ok_or("--config needs a file path")?;
+                config = Some(PathBuf::from(file));
+            }
+            other => return Err(format!("unknown serve option {other:?}")),
+        }
+    }
+    if !stdio {
+        return Err("`wherein serve` requires `--stdio`".to_owned());
+    }
+    Ok(Some(config))
+}
+
 fn size(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{bytes} B")
@@ -182,9 +212,13 @@ fn size(bytes: u64) -> String {
 
 fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
     let config = match &arguments.config {
-        Some(path) => Config::from_file(path)?,
+        Some(path) => {
+            let text = Config::read_file_text(path)?;
+            Config::from_toml(&text)?
+        }
         None => Config::default(),
     };
+
     let mut out = io::stdout().lock();
     match arguments.output {
         Output::List(count) => {
@@ -197,7 +231,7 @@ fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             )?;
             if report.omitted_files > 0 {
                 eprintln!(
-                    "wherein: warning: {} files past the 5,000-file cap were not indexed",
+                    "wherein: warning: {} files past the indexing cap were not indexed",
                     report.omitted_files
                 );
             }
@@ -231,7 +265,7 @@ fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             }
             if selection.omitted_files() > 0 {
                 eprintln!(
-                    "wherein: warning: {} files past the 5,000-file cap were not indexed",
+                    "wherein: warning: {} files past the indexing cap were not indexed",
                     selection.omitted_files()
                 );
             }
@@ -274,6 +308,24 @@ fn summary(selection: &wherein::Selection) -> String {
     )
 }
 
+fn run_serve(config_path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
+    let config = match config_path {
+        Some(path) => {
+            let text = Config::read_file_text(&path)?;
+            Config::from_toml(&text)?
+        }
+        None => Config::default(),
+    };
+    wherein::stdio::serve(config)
+}
+
+fn is_serve_invocation(given: &[String]) -> bool {
+    given.len() >= 2
+        && given[0] == "serve"
+        && (given[1..].iter().any(|arg| arg == "--stdio")
+            || (given.len() == 2 && matches!(given[1].as_str(), "-h" | "--help")))
+}
+
 fn main() -> ExitCode {
     let mut given = Vec::new();
     for argument in std::env::args_os().skip(1) {
@@ -284,6 +336,23 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         }
+    }
+    if is_serve_invocation(&given) {
+        return match parse_serve(&given[1..]) {
+            Ok(None) => ExitCode::SUCCESS,
+            Ok(Some(config_path)) => match run_serve(config_path) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) if is_broken_pipe(error.as_ref()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("wherein: {error}");
+                    ExitCode::FAILURE
+                }
+            },
+            Err(error) => {
+                eprintln!("wherein: {error}\n\n{USAGE}");
+                ExitCode::from(2)
+            }
+        };
     }
     match parse(given.into_iter()) {
         Ok(None) => ExitCode::SUCCESS,
@@ -459,6 +528,49 @@ mod tests {
         .expect("args");
         assert!(matches!(small.output, Output::List(5)));
         assert_eq!(small.question, "error handling");
+    }
+
+    #[test]
+    fn serve_subcommand_parses_stdio_and_optional_config() {
+        let bare = parse_serve(&["--stdio".to_owned()])
+            .expect("ok")
+            .expect("some");
+        assert!(bare.is_none());
+
+        let with_cfg = parse_serve(&[
+            "--stdio".to_owned(),
+            "--config".to_owned(),
+            "/tmp/c.toml".to_owned(),
+        ])
+        .expect("ok")
+        .expect("some");
+        assert_eq!(with_cfg, Some(PathBuf::from("/tmp/c.toml")));
+
+        assert!(parse_serve(&["--config".to_owned(), "/tmp/c.toml".to_owned()]).is_err());
+        assert!(parse_serve(&["--stdio".to_owned(), "--unknown".to_owned()]).is_err());
+
+        // Normal queries starting with the word "serve" must not be hijacked by `serve --stdio`.
+        for normal in [
+            &["serve", "static", "assets"][..],
+            &["serve", "static", "assets", "--list"][..],
+            &["serve", "static", "assets", "--agent"][..],
+            &["serve", "--json", "static", "assets"][..],
+            &["serve", "-n", "3", "static"][..],
+            &["serve", "--", "x"][..],
+        ] {
+            let owned: Vec<String> = normal.iter().map(|s| (*s).to_owned()).collect();
+            assert!(!is_serve_invocation(&owned), "hijacked query: {normal:?}");
+            assert!(parse(owned.into_iter()).is_ok(), "failed parse: {normal:?}");
+        }
+        for serve_cmd in [
+            &["serve", "--stdio"][..],
+            &["serve", "--stdio", "--config", "/tmp/c.toml"][..],
+            &["serve", "--config", "/tmp/c.toml", "--stdio"][..],
+            &["serve", "--help"][..],
+        ] {
+            let owned: Vec<String> = serve_cmd.iter().map(|s| (*s).to_owned()).collect();
+            assert!(is_serve_invocation(&owned), "missed serve: {serve_cmd:?}");
+        }
     }
 
     #[test]

@@ -143,6 +143,45 @@ def make_2k_dense(root: str) -> None:
     git(root, "commit", "-qm", "init")
 
 
+def make_50k(root: str) -> None:
+    """Generates a deterministic 50,000-file monorepo (~245 MiB) for large-scale benchmarks."""
+    if os.path.exists(os.path.join(root, ".git")):
+        return
+    os.makedirs(root, exist_ok=True)
+    git(root, "init", "-q")
+    for i in range(50_000):
+        folder = os.path.join(root, f"services/pkg_{i // 100:03d}/src")
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, f"mod_{i:05d}.rs")
+        lines = [f"// Module {i}\nuse std::collections::HashMap;\n\n"]
+        for j in range(8):
+            lines.append(
+                f"pub fn compute_item_{i}_{j}(input_value: u64, factor: u64) -> u64 {{\n"
+                f"    let mut acc = input_value.wrapping_mul(factor + {j});\n"
+                f"    for step in 0..8 {{\n"
+                f"        acc = acc.wrapping_add(step * {i + j + 1});\n"
+                f"    }}\n"
+                f"    let helper = helper_value_{i % 500}(acc);\n"
+                f"    helper ^ acc\n"
+                f"}}\n\n"
+            )
+        lines.append(f"pub fn helper_value_{i}(x: u64) -> u64 {{ x.wrapping_add({i}) }}\n")
+        if i == 37_421:
+            lines.append(
+                "\n/// Rounds refund amounts to the nearest cent with retry backoff.\n"
+                "pub fn round_refund_cents(amount_mills: u64, retry_backoff_ms: u64) -> u64 {\n"
+                "    (amount_mills + 5) / 10 + retry_backoff_ms * 0\n"
+                "}\n"
+            )
+        content = "".join(lines)
+        while len(content) < 5000:
+            content += f"// filler comment line for module {i} describing state transitions and buffers\n"
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(content)
+    git(root, "add", "-A")
+    git(root, "commit", "-qm", "init")
+
+
 def repo_bytes(root: str) -> tuple[int, int]:
     total = 0
     count = 0
@@ -218,7 +257,40 @@ def measure_peak_rss_mib(cmd: list[str]) -> str:
     return "n/a"
 
 
-def bench_repo(binary: str, label: str, root: str, runs: int, show_git_others: bool) -> None:
+def measure_stdio(binary: str, root: str, question: str, mode: str, runs: int, expected_stdout: bytes) -> tuple[float, float, float]:
+    """Times foreground `wherein serve --stdio` (first query build + warm best/median) and verifies
+    byte-for-byte parity against `expected_stdout`."""
+    proc = subprocess.Popen(
+        [binary, "serve", "--stdio"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+    req = json.dumps({"root": root, "question": question, "mode": mode}) + "\n"
+    t0 = time.perf_counter()
+    proc.stdin.write(req)
+    proc.stdin.flush()
+    first = json.loads(proc.stdout.readline())
+    build_ms = (time.perf_counter() - t0) * 1000.0
+    assert first.get("ok") and first.get("stdout", "").encode("utf-8") == expected_stdout, f"stdio parity mismatch on {root}"
+    times = []
+    for _ in range(runs):
+        t1 = time.perf_counter()
+        proc.stdin.write(req)
+        proc.stdin.flush()
+        resp = json.loads(proc.stdout.readline())
+        dt = (time.perf_counter() - t1) * 1000.0
+        assert resp.get("ok") and resp.get("stdout", "").encode("utf-8") == expected_stdout
+        times.append(dt)
+    proc.stdin.close()
+    proc.wait(timeout=10)
+    times.sort()
+    return build_ms, times[0], times[len(times) // 2]
+
+
+def bench_repo(binary: str, label: str, root: str, runs: int, show_git_others: bool, with_stdio: bool) -> None:
     question = "where are refunds rounded and how does the retry backoff work"
     count, total_bytes = repo_bytes(root)
     mib = total_bytes / (1024 * 1024)
@@ -226,17 +298,15 @@ def bench_repo(binary: str, label: str, root: str, runs: int, show_git_others: b
     avg_kb = (total_bytes / max(count, 1)) / 1000.0
     ask_best, ask_med = measure_cmd([binary, "-C", root, question], runs)
     agent_best, agent_med = measure_cmd([binary, "-C", root, "--agent", question], runs)
-    ask_bytes = len(
-        subprocess.run([binary, "-C", root, question], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True).stdout
-    )
-    agent_bytes = len(
-        subprocess.run(
-            [binary, "-C", root, "--agent", question],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            check=True,
-        ).stdout
-    )
+    ask_out = subprocess.run([binary, "-C", root, question], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True).stdout
+    agent_out = subprocess.run(
+        [binary, "-C", root, "--agent", question],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        check=True,
+    ).stdout
+    ask_bytes = len(ask_out)
+    agent_bytes = len(agent_out)
     rg_str = "n/a"
     if shutil.which("rg"):
         rg_times = []
@@ -249,8 +319,12 @@ def bench_repo(binary: str, label: str, root: str, runs: int, show_git_others: b
             )
             rg_times.append((time.perf_counter() - t0) * 1000.0)
         rg_times.sort()
-        rg_str = f"{rg_times[0]:.1f} ms"
+        rg_str = f"{rg_times[0]:.1f} ms (med {rg_times[len(rg_times)//2]:.1f})"
     rss_str = measure_peak_rss_mib([binary, "-C", root, question])
+    stdio_str = ""
+    if with_stdio:
+        s_build, s_best, s_med = measure_stdio(binary, root, question, "agent", runs, agent_out)
+        stdio_str = f"  stdio-agent: {s_best:.2f} ms (med {s_med:.2f}, build {s_build:.1f} ms)"
     git_str = ""
     if show_git_others and shutil.which("git"):
         g_best, g_med = measure_cmd(
@@ -274,7 +348,7 @@ def bench_repo(binary: str, label: str, root: str, runs: int, show_git_others: b
         f"{label:28s}  {mib:5.1f} MiB ({mb:4.1f} MB, {avg_kb:4.1f} KB/f)  "
         f"ASK: {ask_best:5.2f} ms (med {ask_med:5.2f}, {ask_bytes} B)  "
         f"agent: {agent_best:5.2f} ms (med {agent_med:5.2f}, {agent_bytes} B)  "
-        f"RSS: {rss_str:>8s}  rg -c: {rg_str}{git_str}"
+        f"RSS: {rss_str:>8s}  rg -c: {rg_str}{stdio_str}{git_str}"
     )
 
 
@@ -345,6 +419,9 @@ def main() -> None:
     parser.add_argument("--runs", type=int, default=15)
     parser.add_argument("--dir-5k", default=os.path.join(tmp, "wherein-bench-5k"))
     parser.add_argument("--dir-2k", default=os.path.join(tmp, "wherein-bench-2k-dense"))
+    parser.add_argument("--dir-50k", default=os.path.join(tmp, "wherein-bench-50k"))
+    parser.add_argument("--with-50k", action="store_true", help="Also generate and benchmark the 50,000-file synthetic tier")
+    parser.add_argument("--with-stdio", action="store_true", help="Also benchmark foreground `wherein serve --stdio` warm queries")
     parser.add_argument("--self-repo", default=None)
     parser.add_argument("--git-others", action="store_true", help="Also time standalone git ls-files --others")
     parser.add_argument("--repo", action="append", default=[], help="Also benchmark this real Git repository (repeatable)")
@@ -365,12 +442,16 @@ def main() -> None:
 
     make_5k(args.dir_5k)
     make_2k_dense(args.dir_2k)
+    if args.with_50k:
+        make_50k(args.dir_50k)
     if args.generate_only:
         print("Synthetic benchmarks ready.")
         return
 
-    bench_repo(args.bin, "synth-5k (5000 files)", args.dir_5k, args.runs, args.git_others)
-    bench_repo(args.bin, "synth-2k-dense (2000 files)", args.dir_2k, args.runs, args.git_others)
+    bench_repo(args.bin, "synth-5k (5000 files)", args.dir_5k, args.runs, args.git_others, args.with_stdio)
+    bench_repo(args.bin, "synth-2k-dense (2000 files)", args.dir_2k, args.runs, args.git_others, args.with_stdio)
+    if args.with_50k:
+        bench_repo(args.bin, "synth-50k (50000 files)", args.dir_50k, args.runs, args.git_others, args.with_stdio)
     if args.self_repo:
         bench_self_repo(args.bin, args.self_repo, args.runs)
     for repo in args.repo:

@@ -1,0 +1,737 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! End-to-end tests for the foreground `wherein serve --stdio` NDJSON session:
+//! bit-for-bit parity with cold CLI, zero disk writes, live watcher freshness, symlink/FIFO
+//! confinement, startup-only `--config`, bounded request lines, and `WHEREIN_MAX_RAM_MIB` fallback.
+
+#![cfg(feature = "cli")]
+
+mod common;
+
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    path::Path,
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+};
+
+use common::{git, project};
+use serde_json::{Value, json};
+
+struct StdioSession {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl StdioSession {
+    fn spawn(extra_args: &[&str], envs: &[(&str, &Path)]) -> Self {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_wherein"));
+        cmd.arg("serve").arg("--stdio").args(extra_args);
+        for &(k, v) in envs {
+            cmd.env(k, v);
+        }
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn wherein serve --stdio");
+        let stdin = child.stdin.take().expect("stdin");
+        let stdout = BufReader::new(child.stdout.take().expect("stdout"));
+        Self {
+            child,
+            stdin: Some(stdin),
+            stdout,
+        }
+    }
+
+    fn send_raw(&mut self, line: &[u8]) -> Value {
+        let stdin = self.stdin.as_mut().expect("stdin open");
+        stdin.write_all(line).expect("write line");
+        stdin.write_all(b"\n").expect("write nl");
+        stdin.flush().expect("flush");
+        let mut resp = String::new();
+        let n = self.stdout.read_line(&mut resp).expect("read resp");
+        assert!(n > 0, "unexpected EOF from wherein serve --stdio");
+        serde_json::from_str(&resp).expect("valid json response")
+    }
+
+    fn query(&mut self, req: &Value) -> Value {
+        let line = serde_json::to_string(req).expect("serialize req");
+        self.send_raw(line.as_bytes())
+    }
+
+    fn finish(mut self) {
+        drop(self.stdin.take());
+        let status = self.child.wait().expect("wait child");
+        assert!(status.success(), "serve --stdio exited with {status}");
+    }
+}
+
+fn run_cold(root: &Path, args: &[&str]) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_wherein"))
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .expect("run cold wherein");
+    assert!(
+        output.status.success(),
+        "cold wherein failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("utf8 stdout")
+}
+
+fn dir_is_empty(path: &Path) -> bool {
+    fs::read_dir(path).expect("read_dir").next().is_none()
+}
+
+#[test]
+fn stdio_session_zero_disk_writes_and_cold_parity() {
+    let directory = project(&[
+        (
+            "src/refund.rs",
+            "pub fn round_refund_cents(cents: u64) -> u64 { helper_backoff(cents) }\n",
+        ),
+        (
+            "src/retry.rs",
+            "pub fn helper_backoff(n: u64) -> u64 { n * 2 }\n",
+        ),
+        (
+            "docs/guide.md",
+            "# Refund guide\nExplains round_refund_cents.\n",
+        ),
+    ]);
+    let root = directory.path();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "init"]);
+
+    // Point every common cache/temp/runtime env dir to brand-new empty directories and verify
+    // `wherein serve --stdio` writes 0 bytes anywhere on disk.
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let runtime = tempfile::tempdir().unwrap();
+
+    let mut session = StdioSession::spawn(
+        &[],
+        &[
+            ("TMPDIR", tmp.path()),
+            ("HOME", home.path()),
+            ("XDG_CACHE_HOME", cache.path()),
+            ("XDG_RUNTIME_DIR", runtime.path()),
+        ],
+    );
+
+    let root_str = root.to_str().unwrap();
+    let cases: &[(&str, bool, Option<usize>, &[&str])] = &[
+        ("ask", false, None, &["round_refund_cents"]),
+        ("agent", false, None, &["--agent", "round_refund_cents"]),
+        ("list", false, Some(5), &["--list=5", "round_refund_cents"]),
+        (
+            "agent",
+            true,
+            None,
+            &["--agent", "--json", "round_refund_cents"],
+        ),
+        (
+            "list",
+            true,
+            Some(3),
+            &["--list=3", "--json", "round_refund_cents"],
+        ),
+    ];
+
+    for &(mode, json_flag, limit, cold_args) in cases {
+        let mut req = json!({
+            "root": root_str,
+            "question": "round_refund_cents",
+            "mode": mode,
+            "json": json_flag,
+        });
+        if let Some(n) = limit {
+            req["limit"] = json!(n);
+        }
+        let resp = session.query(&req);
+        assert_eq!(resp["ok"], json!(true), "{resp}");
+        let cold_stdout = run_cold(root, cold_args);
+        assert_eq!(
+            resp["stdout"].as_str().unwrap(),
+            cold_stdout,
+            "parity mismatch for mode={mode} json={json_flag}"
+        );
+    }
+
+    session.finish();
+
+    assert!(dir_is_empty(tmp.path()), "TMPDIR must remain empty");
+    assert!(dir_is_empty(home.path()), "HOME must remain empty");
+    assert!(
+        dir_is_empty(cache.path()),
+        "XDG_CACHE_HOME must remain empty"
+    );
+    assert!(
+        dir_is_empty(runtime.path()),
+        "XDG_RUNTIME_DIR must remain empty"
+    );
+}
+
+#[test]
+fn stdio_session_live_freshness_dist_recreate_and_confinement() {
+    let directory = project(&[
+        ("src/a.rs", "pub fn alpha_entry() -> u32 { 1 }\n"),
+        (
+            "dist/bundle.js",
+            "export function tracked_dist_symbol() { return 1; }\n",
+        ),
+        ("docs/notes.md", "# Public notes\n"),
+    ]);
+    let root = directory.path();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "init"]);
+
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(
+        outside.path().join("notes.md"),
+        "# Secret outside content\n",
+    )
+    .unwrap();
+
+    let mut session = StdioSession::spawn(&[], &[]);
+    let root_str = root.to_str().unwrap();
+
+    // Prime the in-memory index and OS watcher.
+    let r0 = session.query(&json!({
+        "root": root_str,
+        "question": "alpha_entry",
+        "mode": "list",
+    }));
+    assert_eq!(r0["ok"], json!(true));
+    assert!(r0["stdout"].as_str().unwrap().contains("src/a.rs"));
+
+    // 1. Live edit on tracked file (0 ms wait).
+    fs::write(
+        root.join("src/a.rs"),
+        "pub fn alpha_entry() -> u32 { 1 }\npub fn freshly_edited_token() -> u32 { 2 }\n",
+    )
+    .unwrap();
+    let r1 = session.query(&json!({
+        "root": root_str,
+        "question": "freshly_edited_token",
+        "mode": "list",
+    }));
+    assert_eq!(r1["ok"], json!(true));
+    assert_eq!(
+        r1["stdout"].as_str().unwrap(),
+        run_cold(root, &["--list", "freshly_edited_token"])
+    );
+    assert!(r1["stdout"].as_str().unwrap().contains("src/a.rs"));
+
+    // 2. Delete and recreate a tracked `dist/` directory.
+    fs::remove_dir_all(root.join("dist")).unwrap();
+    let r2a = session.query(&json!({
+        "root": root_str,
+        "question": "tracked_dist_symbol",
+        "mode": "list",
+    }));
+    assert_eq!(
+        r2a["stdout"].as_str().unwrap(),
+        run_cold(root, &["--list", "tracked_dist_symbol"])
+    );
+    fs::create_dir_all(root.join("dist")).unwrap();
+    fs::write(
+        root.join("dist/bundle.js"),
+        "export function recreated_dist_symbol() { return 9; }\n",
+    )
+    .unwrap();
+    let r2b = session.query(&json!({
+        "root": root_str,
+        "question": "recreated_dist_symbol",
+        "mode": "list",
+    }));
+    assert_eq!(
+        r2b["stdout"].as_str().unwrap(),
+        run_cold(root, &["--list", "recreated_dist_symbol"])
+    );
+    assert!(r2b["stdout"].as_str().unwrap().contains("dist/bundle.js"));
+
+    // 3. Nested `mkdir -p` followed by a new untracked file.
+    fs::create_dir_all(root.join("nested/sub/deep")).unwrap();
+    fs::write(
+        root.join("nested/sub/deep/leaf.rs"),
+        "pub fn deep_nested_leaf_symbol() -> u32 { 42 }\n",
+    )
+    .unwrap();
+    let r3 = session.query(&json!({
+        "root": root_str,
+        "question": "deep_nested_leaf_symbol",
+        "mode": "list",
+    }));
+    assert_eq!(
+        r3["stdout"].as_str().unwrap(),
+        run_cold(root, &["--list", "deep_nested_leaf_symbol"])
+    );
+    assert!(
+        r3["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("nested/sub/deep/leaf.rs")
+    );
+
+    // 4. `.gitignore` edit ignores a newly created untracked file.
+    fs::write(root.join(".gitignore"), "ignored_dir/\n").unwrap();
+    fs::create_dir_all(root.join("ignored_dir")).unwrap();
+    fs::write(
+        root.join("ignored_dir/skip.rs"),
+        "pub fn gitignored_secret_symbol() {}\n",
+    )
+    .unwrap();
+    let r4 = session.query(&json!({
+        "root": root_str,
+        "question": "gitignored_secret_symbol",
+        "mode": "list",
+    }));
+    assert_eq!(
+        r4["stdout"].as_str().unwrap(),
+        run_cold(root, &["--list", "gitignored_secret_symbol"])
+    );
+    assert!(
+        !r4["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("ignored_dir/skip.rs")
+    );
+
+    // 4b. Truncating `.gitignore` in place (`set_len(0)`) un-ignores `ignored_dir/skip.rs`.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(root.join(".gitignore"))
+        .unwrap()
+        .set_len(0)
+        .unwrap();
+    let r4b = session.query(&json!({
+        "root": root_str,
+        "question": "gitignored_secret_symbol",
+        "mode": "list",
+    }));
+    assert_eq!(
+        r4b["stdout"].as_str().unwrap(),
+        run_cold(root, &["--list", "gitignored_secret_symbol"])
+    );
+    assert!(
+        r4b["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("ignored_dir/skip.rs")
+    );
+
+    // 5. Swap `docs/` for a symlink pointing outside the repo: must never leak outside content.
+    #[cfg(unix)]
+    {
+        fs::remove_dir_all(root.join("docs")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("docs")).unwrap();
+        let r5 = session.query(&json!({
+            "root": root_str,
+            "question": "show docs/notes.md",
+            "mode": "ask",
+        }));
+        assert_eq!(r5["ok"], json!(true));
+        let out = r5["stdout"].as_str().unwrap();
+        assert!(!out.contains("Secret outside content"), "{out}");
+        assert_eq!(out, run_cold(root, &["show docs/notes.md"]));
+    }
+
+    session.finish();
+}
+
+#[test]
+fn stdio_session_startup_config_bounds_and_ram_cap_fallback() {
+    let directory = project(&[
+        (
+            "src/keep.rs",
+            "pub fn refund_handler() { let tok = \"CUSTOM_SECRET_999\"; }\n",
+        ),
+        (
+            "generated/skip.rs",
+            "pub fn refund_handler_generated() {}\n",
+        ),
+    ]);
+    let root = directory.path();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "init"]);
+
+    let cfg_dir = tempfile::tempdir().unwrap();
+    let cfg_path = cfg_dir.path().join("wherein.toml");
+    fs::write(
+        &cfg_path,
+        "ignore_paths = [\"generated/\"]\nredact_literals = [\"CUSTOM_SECRET_999\"]\n",
+    )
+    .unwrap();
+
+    // 1. Startup `--config` is honored and per-request `config_path` is rejected.
+    let mut session = StdioSession::spawn(&["--config", cfg_path.to_str().unwrap()], &[]);
+    let root_str = root.to_str().unwrap();
+
+    let ok = session.query(&json!({
+        "root": root_str,
+        "question": "refund_handler",
+        "mode": "ask",
+    }));
+    assert_eq!(ok["ok"], json!(true), "{ok}");
+    let out = ok["stdout"].as_str().unwrap();
+    assert!(!out.contains("generated/skip.rs"), "{out}");
+    assert!(!out.contains("CUSTOM_SECRET_999"), "{out}");
+    assert!(out.contains("[redacted]"), "{out}");
+
+    let rejected_cfg = session.query(&json!({
+        "root": root_str,
+        "question": "refund_handler",
+        "config_path": cfg_path.to_str().unwrap(),
+    }));
+    assert_eq!(rejected_cfg["ok"], json!(false));
+    assert!(rejected_cfg["error"].as_str().unwrap().contains("--config"));
+
+    let rejected_null_cfg = session.query(&json!({
+        "root": root_str,
+        "question": "refund_handler",
+        "config_path": null,
+    }));
+    assert_eq!(rejected_null_cfg["ok"], json!(false));
+
+    let rejected_unknown = session.query(&json!({
+        "root": root_str,
+        "question": "refund_handler",
+        "config": "/tmp/evil.toml",
+    }));
+    assert_eq!(rejected_unknown["ok"], json!(false));
+
+    // 2. Oversized > 256 KiB NDJSON line is rejected without crashing, and next request succeeds.
+    let giant = format!(
+        "{{\"root\":\"{root_str}\",\"question\":\"{}\"}}",
+        "a".repeat(300 * 1024)
+    );
+    let oversized = session.send_raw(giant.as_bytes());
+    assert_eq!(oversized["ok"], json!(false));
+    assert!(oversized["error"].as_str().unwrap().contains("256 KiB"));
+
+    // Invalid JSON and zero list limit are handled cleanly.
+    let bad_json = session.send_raw(b"{not valid json");
+    assert_eq!(bad_json["ok"], json!(false));
+
+    let bad_limit = session.query(&json!({
+        "root": root_str,
+        "question": "refund_handler",
+        "mode": "list",
+        "limit": 0,
+    }));
+    assert_eq!(bad_limit["ok"], json!(false));
+
+    // Session is still healthy after errors.
+    let after = session.query(&json!({
+        "root": root_str,
+        "question": "refund_handler",
+        "mode": "list",
+    }));
+    assert_eq!(after["ok"], json!(true));
+    assert!(after["stdout"].as_str().unwrap().contains("src/keep.rs"));
+    session.finish();
+
+    // 3. `WHEREIN_MAX_RAM_MIB=0` forces stateless cold fallback with identical results.
+    let mut cold_session = StdioSession::spawn(&[], &[("WHEREIN_MAX_RAM_MIB", Path::new("0"))]);
+    let resp = cold_session.query(&json!({
+        "root": root_str,
+        "question": "refund_handler",
+        "mode": "list",
+    }));
+    assert_eq!(resp["ok"], json!(true));
+    assert_eq!(
+        resp["stdout"].as_str().unwrap(),
+        run_cold(root, &["--list", "refund_handler"])
+    );
+    cold_session.finish();
+}
+
+#[test]
+fn stdio_session_linked_worktree_git_metadata_freshness() {
+    let main_dir = project(&[
+        ("src/a.rs", "pub fn alpha_entry() -> u32 { 1 }\n"),
+        (
+            "dist/bundle.js",
+            "export function worktree_dist_symbol() { return 1; }\n",
+        ),
+    ]);
+    let main_root = main_dir.path();
+    git(main_root, &["add", "-A"]);
+    git(main_root, &["commit", "-qm", "init"]);
+
+    let wt_parent = tempfile::tempdir().unwrap();
+    let wt_root = wt_parent.path().join("linked-wt");
+    git(
+        main_root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "wt-branch",
+            wt_root.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        wt_root.join(".git").is_file(),
+        "worktree .git must be a file"
+    );
+
+    let mut session = StdioSession::spawn(&[], &[]);
+    let wt_str = wt_root.to_str().unwrap();
+
+    // Prime watcher in linked worktree.
+    let r0 = session.query(&json!({
+        "root": wt_str,
+        "question": "worktree_dist_symbol",
+        "mode": "list",
+    }));
+    assert_eq!(r0["ok"], json!(true));
+    assert!(r0["stdout"].as_str().unwrap().contains("dist/bundle.js"));
+
+    // Untrack `dist/bundle.js` in the linked worktree (modifies `.git/worktrees/.../index`).
+    git(&wt_root, &["rm", "--cached", "-q", "dist/bundle.js"]);
+    let r1 = session.query(&json!({
+        "root": wt_str,
+        "question": "worktree_dist_symbol",
+        "mode": "list",
+    }));
+    assert_eq!(
+        r1["stdout"].as_str().unwrap(),
+        run_cold(&wt_root, &["--list", "worktree_dist_symbol"]),
+        "worktree git rm --cached parity failed"
+    );
+    assert!(!r1["stdout"].as_str().unwrap().contains("dist/bundle.js"));
+
+    // Add a rule to the shared common dir's `info/exclude`.
+    fs::write(
+        wt_root.join("scratch.rs"),
+        "pub fn excluded_worktree_scratch() {}\n",
+    )
+    .unwrap();
+    let r2 = session.query(&json!({
+        "root": wt_str,
+        "question": "excluded_worktree_scratch",
+        "mode": "list",
+    }));
+    assert!(r2["stdout"].as_str().unwrap().contains("scratch.rs"));
+
+    fs::create_dir_all(main_root.join(".git/info")).unwrap();
+    fs::write(main_root.join(".git/info/exclude"), "scratch.rs\n").unwrap();
+    let r3 = session.query(&json!({
+        "root": wt_str,
+        "question": "excluded_worktree_scratch",
+        "mode": "list",
+    }));
+    assert_eq!(
+        r3["stdout"].as_str().unwrap(),
+        run_cold(&wt_root, &["--list", "excluded_worktree_scratch"]),
+        "worktree info/exclude parity failed"
+    );
+    assert!(!r3["stdout"].as_str().unwrap().contains("scratch.rs"));
+
+    session.finish();
+}
+
+#[test]
+fn stdio_session_ram_cap_growth_and_two_repo_eviction_never_returns_empty() {
+    // Helper generating a Rust file with ~500 distinct identifiers (~25 KiB) so a small number
+    // of files cleanly crosses a 2 MiB / 4 MiB retained-index cap in tests.
+    fn make_dense_file(tag: &str, idx: usize) -> String {
+        use std::fmt::Write as _;
+        let mut s = format!("pub fn {tag}_entry_{idx}() -> u64 {{ {tag}_target_symbol() }}\n");
+        for k in 0..350 {
+            let _ = writeln!(
+                s,
+                "pub fn {tag}_sym_{idx}_{k}(arg_{idx}_{k}: u64) -> u64 {{ arg_{idx}_{k} + {k} }}"
+            );
+        }
+        s
+    }
+
+    // Repro 1: single repo starts under 2 MiB cap, then grows past the cap -> must fall back to
+    // cold with exact non-empty parity on every subsequent query (never empty!).
+    let r1_dir = tempfile::tempdir().unwrap();
+    let r1 = r1_dir.path();
+    fs::create_dir_all(r1.join("src")).unwrap();
+    fs::write(
+        r1.join("src/target.rs"),
+        "pub fn grow_target_symbol() -> u64 { 42 }\n",
+    )
+    .unwrap();
+    for i in 0..10 {
+        fs::write(
+            r1.join(format!("src/m_{i:03}.rs")),
+            make_dense_file("grow", i),
+        )
+        .unwrap();
+    }
+    git(r1, &["init", "-q"]);
+    git(r1, &["add", "-A"]);
+    git(r1, &["commit", "-qm", "init"]);
+
+    let mut s1 = StdioSession::spawn(&[], &[("WHEREIN_MAX_RAM_MIB", Path::new("2"))]);
+    let r1_str = r1.to_str().unwrap();
+    let initial = s1.query(&json!({
+        "root": r1_str,
+        "question": "grow_target_symbol",
+        "mode": "list",
+    }));
+    assert_eq!(initial["ok"], json!(true));
+    assert_eq!(
+        initial["stdout"].as_str().unwrap(),
+        run_cold(r1, &["--list", "grow_target_symbol"])
+    );
+
+    // Grow repo past 2 MiB retained index cap.
+    for i in 10..60 {
+        fs::write(
+            r1.join(format!("src/m_{i:03}.rs")),
+            make_dense_file("grow", i),
+        )
+        .unwrap();
+    }
+    let expected_grown = run_cold(r1, &["--list", "grow_target_symbol"]);
+    assert!(!expected_grown.is_empty());
+    for turn in 0..3 {
+        let resp = s1.query(&json!({
+            "root": r1_str,
+            "question": "grow_target_symbol",
+            "mode": "list",
+        }));
+        assert_eq!(resp["ok"], json!(true));
+        assert_eq!(
+            resp["stdout"].as_str().unwrap(),
+            expected_grown,
+            "post-growth turn {turn} must match cold and never return empty"
+        );
+    }
+    s1.finish();
+
+    // Repro 2: two repos A + B fit together under a 3 MiB cap; editing/growing A forces
+    // compaction that no longer fits alongside B -> `sync_existing` fails, evicts B, and rebuilds
+    // A cleanly (never returning empty!).
+    let a_dir = tempfile::tempdir().unwrap();
+    let b_dir = tempfile::tempdir().unwrap();
+    let (a, b) = (a_dir.path(), b_dir.path());
+    fs::create_dir_all(a.join("src")).unwrap();
+    fs::create_dir_all(b.join("src")).unwrap();
+    fs::write(
+        a.join("src/target.rs"),
+        "pub fn alpha_target_symbol() -> u64 { 1 }\n",
+    )
+    .unwrap();
+    for i in 0..18 {
+        fs::write(
+            a.join(format!("src/a_{i:03}.rs")),
+            make_dense_file("alpha", i),
+        )
+        .unwrap();
+    }
+    for i in 0..14 {
+        fs::write(
+            b.join(format!("src/b_{i:03}.rs")),
+            make_dense_file("beta", i),
+        )
+        .unwrap();
+    }
+    for repo in [a, b] {
+        git(repo, &["init", "-q"]);
+        git(repo, &["add", "-A"]);
+        git(repo, &["commit", "-qm", "init"]);
+    }
+
+    let mut s2 = StdioSession::spawn(
+        &[],
+        &[
+            ("WHEREIN_MAX_RAM_MIB", Path::new("3")),
+            ("WHEREIN_TRACE", Path::new("1")),
+        ],
+    );
+    let (a_str, b_str) = (a.to_str().unwrap(), b.to_str().unwrap());
+    let ra0 = s2.query(&json!({"root": a_str, "question": "alpha_target_symbol", "mode": "list"}));
+    assert_eq!(ra0["ok"], json!(true));
+    assert!(
+        !ra0["trace"].as_str().unwrap().contains("cold-ram-cap"),
+        "repo A should fit under 3 MiB cap: {}",
+        ra0["trace"]
+    );
+    let rb0 = s2.query(&json!({"root": b_str, "question": "beta_entry_0", "mode": "list"}));
+    assert_eq!(rb0["ok"], json!(true));
+    assert!(
+        !rb0["trace"].as_str().unwrap().contains("cold-ram-cap"),
+        "repo B should fit alongside A under 3 MiB cap: {}",
+        rb0["trace"]
+    );
+    // Verify BOTH A and B are simultaneously cached before mutating A (`hit=true` on A).
+    let ra_still_cached =
+        s2.query(&json!({"root": a_str, "question": "alpha_target_symbol", "mode": "list"}));
+    assert_eq!(ra_still_cached["ok"], json!(true));
+    assert!(
+        ra_still_cached["trace"]
+            .as_str()
+            .unwrap()
+            .contains("hit=true"),
+        "expected A to remain cached alongside B before edit, got: {}",
+        ra_still_cached["trace"]
+    );
+
+    // Edit `src/target.rs` and add 22 dense files to A so A (~2.2 MiB) still fits alone under
+    // 3 MiB, but no longer fits alongside B (~1.2 MiB) -> forces `sync_existing` to fail, evict B,
+    // and cleanly rebuild A.
+    fs::write(
+        a.join("src/target.rs"),
+        "pub fn alpha_target_symbol() -> u64 { 2 }\npub fn alpha_edited_symbol() -> u64 { 3 }\n",
+    )
+    .unwrap();
+    for i in 18..40 {
+        fs::write(
+            a.join(format!("src/a_{i:03}.rs")),
+            make_dense_file("alpha", i),
+        )
+        .unwrap();
+    }
+    let expected_a = run_cold(a, &["--list", "alpha_edited_symbol"]);
+    assert!(expected_a.contains("src/target.rs"));
+    for turn in 0..3 {
+        let resp = s2.query(&json!({
+            "root": a_str,
+            "question": "alpha_edited_symbol",
+            "mode": "list",
+        }));
+        assert_eq!(resp["ok"], json!(true));
+        let trace = resp["trace"].as_str().unwrap();
+        if turn == 0 {
+            assert!(
+                trace.contains("hit=false") && !trace.contains("cold-ram-cap"),
+                "expected eviction + clean rebuild of A on turn 0, got: {trace}"
+            );
+        } else {
+            assert!(
+                trace.contains("hit=true"),
+                "expected warm cache hit on turn {turn}, got: {trace}"
+            );
+        }
+        assert_eq!(
+            resp["stdout"].as_str().unwrap(),
+            expected_a,
+            "two-repo eviction turn {turn} must match cold and never return empty"
+        );
+    }
+    // Verify B was genuinely evicted during A's rebuild.
+    let rb_after = s2.query(&json!({"root": b_str, "question": "beta_entry_0", "mode": "list"}));
+    assert_eq!(rb_after["ok"], json!(true));
+    assert!(
+        rb_after["trace"].as_str().unwrap().contains("hit=false"),
+        "expected B to have been evicted when A rebuilt, got: {}",
+        rb_after["trace"]
+    );
+    s2.finish();
+}

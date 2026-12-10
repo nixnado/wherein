@@ -1,10 +1,10 @@
 # wherein
 
-Finds the files of a project that a prompt or question is about, fast and without a persistent
-index, and builds safe, budgeted context for a language model or coding agent: a map of the
-project with what its files define, the likely places to start with stated reasons and, for models
-that cannot read files themselves, excerpts of the best-matching files with omitted line numbers
-marked.
+Finds the files of a project that a prompt or question is about — with no persistent disk index, no
+background daemon, and no arbitrary small file cap — and builds safe, budgeted context for a
+language model or coding agent: a map of the project with what its files define, the likely places
+to start with stated reasons and, for models that cannot read files themselves, excerpts of the
+best-matching files with omitted line numbers marked.
 
 ## Why this exists
 
@@ -52,9 +52,15 @@ below are measured on macOS, Linux (aarch64 via Podman), and Windows (`windows-l
   files mark omitted spans with their exact line numbers (`[... lines 7-140 not shown ...]`) so a
   model can still cite real lines. Default (`ASK`) mode also keeps the project map and attached
   files in stable path order so LLM prompt-prefix caches hit across turns.
-- **Always fresh, local only**: `wherein` keeps no index on disk, makes no network requests, and
-  reads live saved files on every run (including uncommitted edits and unignored untracked files).
-  You decide what to do with the output.
+- **Zero disk writes, zero background daemon**: `wherein` makes no network requests, spawns no
+  background processes, and never writes anything to disk — neither inside the repository nor in
+  any cache or temp directory. Single-shot CLI calls scan live files directly in-process. For
+  multi-turn agent loops, both the Rust library (`wherein::Workspace`) and the foreground
+  `wherein serve --stdio [--config <file>]` NDJSON session keep a compact, memory-bounded
+  in-memory inverted index (never storing raw file text) and exit cleanly when the session ends.
+  On macOS and Linux, `serve --stdio` uses synchronous inline OS watchers (`kqueue` `O_EVTONLY`
+  within a 64k vnode budget on macOS; native `inotify` on Linux) and falls back cleanly to parallel
+  stat-validated reconciliation above budget or on Windows. You decide what to do with the output.
 
 ## Install and CLI usage
 
@@ -103,8 +109,10 @@ Options:
   agents that read files themselves.
 - `--list[=<n>]` / `-n, --limit <n>`: Print up to the top `n` matching files (default 10, omitting
   `0.00`-score non-matches) with their scores and reasons. Bare `--list <n>` treats `1..=100` as
-  the count so queries like `--list 404 error handling` do not swallow HTTP status codes. Warns on
-  `stderr` when a repository exceeds the 5,000-file cap.
+  the count so queries like `--list 404 error handling` do not swallow HTTP status codes.
+- `wherein serve --stdio [--config <file>]`: Foreground NDJSON session over stdin/stdout for agent
+  harnesses, keeping a bounded in-memory inverted index (`WHEREIN_MAX_RAM_MIB`, default `512 MiB`)
+  with synchronous OS-watcher freshness (zero disk writes, exits cleanly on stdin EOF).
 - `--json`: Emit structured JSON instead of text.
 - `-h, --help`, `-V, --version`: Print usage or version.
 
@@ -229,14 +237,23 @@ names rather than raw file size (on `synth-2k-dense`, plural matching hits `retr
 files and exercises the full radix-indexed link graph at 15.3 MiB RSS).
 
 For repeated and follow-up queries in a single process using `wherein::Workspace`, unchanged files
-are checked with `stat` instead of re-opened, and per-file 256-bit bloom filters skip non-matching
-term and definition lookups. Measured via `bench_workspace` (best of 15 runs, bit-for-bit identical
-output for both repeated Q1 and a distinct follow-up Q2):
+are verified with `stat` instead of re-opened and scored through a compact in-memory inverted index
+and CSR symbol link graph (`12.8 MiB` for 5,000 files, `65.5 MiB` for 50,000 files, never storing
+raw file text or writing to disk). For non-Rust harnesses, `wherein serve --stdio` exposes the same
+in-memory index with synchronous inline OS watchers (`kqueue` on macOS, `inotify` on Linux),
+bringing warm queries down to `0.14–0.30 ms` on 220–5,000 files and `0.23–5.8 ms` on 35k–50k files
+with bit-for-bit cold parity (see [docs/COMPARISON.md](https://github.com/nixnado/wherein/blob/main/docs/COMPARISON.md)
+for full 15-run tables and attribution ablations). Measured via `bench_workspace` (best of 15 runs,
+bit-for-bit identical output for both repeated Q1 and a distinct follow-up Q2):
 
-- **macOS (Apple M1 Pro):** `synth-5k` drops from `48.3 ms` cold in-process to `14.2 ms` warm on
-  Q1 and `17.4 ms` on a distinct follow-up Q2 with `Files::Git` (`11.5 ms` with `Files::Listed`);
-  `synth-2k-dense` drops from `37.5 ms` cold to `16.6 ms` on Q1 and `17.8 ms` on Q2 with
-  `Files::Git` (`12.7 ms` with `Files::Listed`).
+- **macOS (Apple M4 Max, `rustc 1.100.1`):** `synth-5k` drops from `44.9 ms` cold in-process to
+  `7.6 ms` warm on Q1 and `8.1 ms` on Q2 with `Files::Git` (`4.3 ms` with `Files::Listed`,
+  `12.8 MiB` index RAM); `synth-2k-dense` drops from `28.1 ms` cold to `5.2 ms` on Q1 and `6.1 ms`
+  on Q2 (`3.9 ms` with `Files::Listed`, `27.1 MiB`); `synth-50k` (all 50,000 files, 0 omitted)
+  drops from `988.2 ms` cold to `77.2 ms` on Q1 and `82.0 ms` on Q2 (`48.8 ms` with
+  `Files::Listed`, `65.5 MiB`).
+- **macOS (Apple M1 Pro, earlier 5k baseline):** `synth-5k` dropped from `48.3 ms` cold to
+  `14.2 ms` warm on Q1 and `17.4 ms` on Q2 (`11.5 ms` with `Files::Listed`).
 - **Linux (aarch64 in Podman, `rustc 1.98.1`):** cold CLI finishes `synth-5k` in `28.5 ms` ASK
   (`28.2 ms` `--agent`) and `synth-2k-dense` in `35.8 ms` ASK (`37.2 ms` `--agent`), and this
   45-file repo in `2.6 ms` with `--agent` (`6.6 ms` in ASK mode). Warm `Workspace` queries drop to
@@ -257,8 +274,8 @@ output for both repeated Q1 and a distinct follow-up Q2):
 |---|---|---|---|
 | Repo packers | `repomix`, `gitingest`, `files-to-prompt` | Pack whole repos into one prompt | Ranks and budgets per question, never dumps unrelated code, redacts secrets, marks omitted line spans |
 | Tree-sitter repo maps / search | `probe`, Aider ports | AST-accurate symbol graphs and code blocks | Pure safe Rust (`#![forbid(unsafe_code)]`), ~2.0 MiB macOS / ~2.2 MiB Linux binary, zero C grammars or persistent index, built-in symlink/credential/redaction boundary |
-| Vector / semantic indexers | Embedding DBs, RAG tools | Match concepts without shared words | Zero disk index, no model downloads or background daemon, instant freshness on uncommitted edits in tens of milliseconds |
-| Raw text search | `ripgrep` | Fastest exact regex search (no 5,000-file cap) | Combines path, definition, BM25, and symbol-link ranking into prompt-ready budgeted context with stated reasons |
+| Vector / semantic indexers | Embedding DBs, RAG tools | Match concepts without shared words | No model downloads, external DB, persistent index, or background daemon; pure local lexical + symbol-graph ranking with immediate freshness on uncommitted edits |
+| Raw text search | `ripgrep` | Fastest exact regex search | Combines path, definition, BM25, and symbol-link ranking into prompt-ready budgeted context with stated reasons; sub-millisecond to ~10 ms on 2k–50k file repos in foreground `serve --stdio` sessions |
 
 From an agentic implementation standpoint, `wherein` is designed as a fast, deterministic **first hop** rather than a replacement for reading files or running exact search:
 
@@ -274,15 +291,15 @@ For side-by-side outputs, cross-OS latency (macOS, Linux, and Windows CI), anony
 
 - Definitions come from fast line scanners rather than full AST parsers, so unusual formatting can
   be missed. Ranking is lexical (identifiers and words), not semantic embeddings.
-- Up to 5,000 files are indexed per run. When a repository has more than 5,000 eligible files,
-  `wherein` prioritizes production source code over tests/configs and docs/fixtures and balances
-  across folder buckets (rather than dropping the end of the alphabet), and reports the exact
-  omitted count in the project map header, `Selection::omitted_files()`, `RankReport::omitted_files`,
-  and a warning on `stderr` in all CLI modes (including `--list`).
+- **No arbitrary small file cap**: `wherein` indexes eligible files without the earlier 5,000-file
+  cap (bounded only by a 10,000,000-file OOM safety ceiling). Cold single-shot runs pack per-file
+  identifiers into per-worker arenas and a compact radix definition table; multi-turn sessions
+  (`Workspace::with_max_memory_bytes` and `WHEREIN_MAX_RAM_MIB`, default `512 MiB` in
+  `serve --stdio`) drop the in-memory index and fall back to stateless cold scans if a repository
+  exceeds the configured RAM cap. Nothing is ever written to disk.
 - Files larger than 256 KiB are listed without reading their contents; binary files containing a
   NUL byte are skipped (neither listed nor read). Every readable file up to 256 KiB is read in full
-  while total bytes read stay within the 128 MiB budget; if a repository exceeds 128 MiB of
-  readable text, remaining files fall back to reading their first 2 KiB.
+  deterministically.
 - Tracked source packages using plain names (such as rustfmt's `tests/target/`, CPython's
   `Lib/venv/`, coverage.py's `coverage/`), capitalized folders (`lib/Target/X86/...`), and source
   files whose names contain words like `password` or `secret` (`src/password_reset.py`) stay

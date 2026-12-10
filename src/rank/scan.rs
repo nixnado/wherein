@@ -15,32 +15,52 @@ use super::{
     },
 };
 
-/// Fixed-capacity inline frequency array for up to [`MAX_TERMS`] query terms, avoiding a heap
-/// allocation per indexed file.
-#[derive(Clone, Copy)]
+/// Sparse term-frequency list for up to [`MAX_TERMS`] query terms: zero heap allocation for the
+/// vast majority of files that match no query terms, shrinking each indexed file by 112 bytes.
+#[derive(Clone)]
 pub(crate) struct Frequencies {
-    values: [u32; MAX_TERMS],
+    entries: Box<[(u8, u32)]>,
+    #[cfg(test)]
     len: u8,
 }
 
 impl Frequencies {
     #[inline]
-    pub(crate) fn zeros(len: usize) -> Self {
-        debug_assert!(len <= MAX_TERMS);
+    pub(crate) fn from_counts(counts: &[u32]) -> Self {
+        debug_assert!(counts.len() <= MAX_TERMS);
+        let nnz = counts.iter().filter(|&&c| c > 0).count();
+        let entries = if nnz == 0 {
+            Box::new([])
+        } else {
+            let mut vec = Vec::with_capacity(nnz);
+            for (term, &count) in counts.iter().enumerate() {
+                if count > 0 {
+                    vec.push((term as u8, count));
+                }
+            }
+            vec.into_boxed_slice()
+        };
         Self {
-            values: [0; MAX_TERMS],
-            len: len as u8,
+            entries,
+            #[cfg(test)]
+            len: counts.len() as u8,
         }
     }
 
     #[inline]
-    pub(crate) fn as_slice(&self) -> &[u32] {
-        &self.values[..usize::from(self.len)]
+    pub(crate) fn iter_nonzero(&self) -> impl Iterator<Item = (usize, u32)> + '_ {
+        self.entries
+            .iter()
+            .map(|&(term, count)| (usize::from(term), count))
     }
 
-    #[inline]
-    pub(crate) fn as_mut_slice(&mut self) -> &mut [u32] {
-        &mut self.values[..usize::from(self.len)]
+    #[cfg(test)]
+    pub(crate) fn to_vec(&self) -> Vec<u32> {
+        let mut out = vec![0u32; usize::from(self.len)];
+        for &(term, count) in &self.entries {
+            out[usize::from(term)] = count;
+        }
+        out
     }
 }
 
@@ -50,7 +70,8 @@ impl Frequencies {
 pub(crate) struct Scan {
     pub(crate) frequencies: Frequencies,
     pub(crate) length: u32,
-    /// Fingerprints of its distinct identifiers of four or more characters.
+    /// Fingerprints of its distinct identifiers of four or more characters (verified in unit tests).
+    #[cfg(test)]
     pub(crate) identifiers: Arc<[u64]>,
 }
 
@@ -66,8 +87,8 @@ pub(crate) struct CachedScan {
 impl CachedScan {
     /// Materializes a [`Scan`] for `query` without re-reading or re-scanning the file.
     pub(crate) fn to_scan(&self, query: &Query) -> Scan {
-        let mut frequencies = Frequencies::zeros(query.terms.len());
-        let out = frequencies.as_mut_slice();
+        let mut counts = [0u32; MAX_TERMS];
+        let out = &mut counts[..query.terms.len()];
         for (dst, &hash) in out.iter_mut().zip(&query.term_hashes[..query.terms.len()]) {
             if !bloom_may_contain(&self.term_bloom, hash) {
                 continue;
@@ -80,8 +101,9 @@ impl CachedScan {
             }
         }
         Scan {
-            frequencies,
+            frequencies: Frequencies::from_counts(out),
             length: self.length,
+            #[cfg(test)]
             identifiers: Arc::clone(&self.identifiers),
         }
     }
@@ -91,10 +113,10 @@ impl CachedScan {
 /// done on the thread that reads the file.
 pub(crate) struct Hits {
     /// Bitmask of query terms matched by the file's path.
-    pub(super) path: u32,
+    pub(crate) path: u32,
     /// Sparse list of `(term_index, definition_name, is_exact)` for matched definitions.
     /// Empty (zero heap allocations) for the vast majority of files.
-    pub(super) definition: Vec<(u8, String, bool)>,
+    pub(crate) definition: Vec<(u8, String, bool)>,
 }
 
 #[derive(Clone, Copy)]
@@ -363,6 +385,28 @@ pub(crate) fn hits(path: &str, names: &[&[u8]], query: &Query, scratch: &mut Scr
     }
 }
 
+/// Appends deduplicated fingerprints of the names a file defines into `arena`, returning
+/// `(start, len)`.
+pub(crate) fn defines_into(
+    names: &[&[u8]],
+    scratch: &mut Scratch,
+    arena: &mut Vec<u64>,
+) -> (u32, u32) {
+    let prints = &mut scratch.def_prints;
+    prints.clear();
+    for &name in names {
+        if name.len() >= 4 {
+            prints.push(fingerprint(name));
+        }
+    }
+    prints.sort_unstable();
+    prints.dedup();
+    let start = u32::try_from(arena.len()).unwrap_or(u32::MAX);
+    let len = u32::try_from(prints.len()).unwrap_or(u32::MAX);
+    arena.extend_from_slice(prints);
+    (start, len)
+}
+
 /// Fingerprints of the names a file defines that can link it to the files that use them.
 pub(crate) fn defines(names: &[&[u8]], scratch: &mut Scratch) -> Arc<[u64]> {
     let prints = &mut scratch.def_prints;
@@ -429,15 +473,22 @@ fn all_lowercase_ident(bytes: &[u8]) -> bool {
     bytes.iter().all(|&byte| byte >= b'a')
 }
 
-pub(crate) fn scan(bytes: &[u8], query: &Query, scratch: &mut Scratch) -> Scan {
+/// Scans `bytes` for query term frequencies and distinct >=4-byte identifier fingerprints,
+/// appending identifier fingerprints directly into `out_idents` (e.g. a per-worker flat arena).
+pub(crate) fn scan_into_arena(
+    bytes: &[u8],
+    query: &Query,
+    scratch: &mut Scratch,
+    out_idents: &mut Vec<u64>,
+) -> (Frequencies, u32, u32, u32) {
     let has_terms = !query.terms.is_empty();
     let has_len3 = query.len3_mask != 0;
-    let mut frequencies = Frequencies::zeros(query.terms.len());
-    let freqs = frequencies.as_mut_slice();
+    let mut counts = [0u32; MAX_TERMS];
+    let freqs = &mut counts[..query.terms.len()];
     let mut length = 0u32;
-    let Scratch { seen, idents, .. } = scratch;
+    let seen = &mut scratch.seen;
     seen.clear();
-    idents.clear();
+    let id_start = out_idents.len();
     let len = bytes.len();
     let mut at = 0;
     while at < len {
@@ -469,7 +520,7 @@ pub(crate) fn scan(bytes: &[u8], query: &Query, scratch: &mut Scratch) -> Scan {
             let print = fingerprint(tok);
             match seen.probe_or_insert(print) {
                 SeenState::New(slot_index) => {
-                    idents.push(print);
+                    out_idents.push(print);
                     if has_terms {
                         let hit = if all_lowercase_ident(tok) {
                             if let Some(index) = query.position_bytes(tok) {
@@ -501,7 +552,22 @@ pub(crate) fn scan(bytes: &[u8], query: &Query, scratch: &mut Scratch) -> Scan {
             query.count_three(&bytes[start..at], freqs);
         }
     }
+    let id_len = out_idents.len() - id_start;
+    (
+        Frequencies::from_counts(freqs),
+        length,
+        u32::try_from(id_start).unwrap_or(u32::MAX),
+        u32::try_from(id_len).unwrap_or(u32::MAX),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn scan(bytes: &[u8], query: &Query, scratch: &mut Scratch) -> Scan {
+    let mut idents = std::mem::take(&mut scratch.idents);
+    idents.clear();
+    let (frequencies, length, _, _) = scan_into_arena(bytes, query, scratch, &mut idents);
     let identifiers = Arc::from(idents.as_slice());
+    scratch.idents = idents;
     Scan {
         frequencies,
         length,
