@@ -890,6 +890,43 @@ impl InvertedIndex {
         live_delta
     }
 
+    /// Fast `--list` ranking: computes ONLY top `limit` matching files with exact scores and
+    /// reasons without cloning all file paths.
+    #[cfg(feature = "cli")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rank_top(
+        &self,
+        question: &str,
+        extensions: &HashSet<String>,
+        focus: &[String],
+        config: &Config,
+        limit: usize,
+        scratch: &mut QueryScratch,
+    ) -> Vec<Ranked> {
+        let (_query, scored, _visible) = self.query_ranked(
+            question,
+            extensions,
+            focus,
+            config,
+            Some(limit),
+            Some((limit, false)),
+            scratch,
+        );
+        let live_delta = self.sorted_live_delta(config);
+        scored
+            .into_iter()
+            .take(limit)
+            .map(|sd| {
+                let (path, _, _) = self.resolve_scored(&sd, &live_delta);
+                Ranked {
+                    path: path.to_owned(),
+                    score: sd.score,
+                    reason: sd.reason.map(|r| r.describe_with(config)),
+                }
+            })
+            .collect()
+    }
+
     /// Full `rank()` result (all live visible files, best first, matching `wherein::rank`).
     pub(crate) fn rank_all(
         &self,

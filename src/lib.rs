@@ -63,6 +63,11 @@ mod inv_index;
 mod rank;
 mod read;
 pub mod redact;
+#[cfg(feature = "cli")]
+#[doc(hidden)]
+pub mod stdio;
+#[cfg(all(feature = "cli", unix))]
+mod watch;
 mod workspace;
 
 use std::{fmt, fs, path::Path};

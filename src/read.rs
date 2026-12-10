@@ -354,6 +354,86 @@ impl RootDir {
             }
         }
     }
+
+    /// Opens `rel` (or `.` when empty) as a read-only directory descriptor strictly through
+    /// `openat(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` at every component, refusing symlinks and
+    /// `..` traversal without any path-based TOCTOU window.
+    #[cfg(all(feature = "cli", unix))]
+    pub(crate) fn open_dir_confined(&self, rel: &str) -> Option<OwnedFd> {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mut cur = rustix::fs::openat(self.fd.as_fd(), ".", flags, Mode::empty()).ok()?;
+        if rel.is_empty() {
+            return Some(cur);
+        }
+        for part in rel.split('/') {
+            if part.is_empty() || matches!(part, "." | "..") {
+                return None;
+            }
+            cur = rustix::fs::openat(cur.as_fd(), part, flags, Mode::empty()).ok()?;
+        }
+        Some(cur)
+    }
+}
+
+/// Entry classification returned by [`read_dir_fd`].
+#[cfg(all(feature = "cli", unix))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirEntryKind {
+    Dir,
+    File,
+    Other,
+}
+
+/// Opens an immediate child directory of `parent` via `openat(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`.
+#[cfg(all(feature = "cli", unix))]
+pub(crate) fn open_child_dir(parent: BorrowedFd<'_>, name: &str) -> Option<OwnedFd> {
+    if name.is_empty() || matches!(name, "." | "..") || name.contains('/') {
+        return None;
+    }
+    rustix::fs::openat(
+        parent,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()
+}
+
+/// Reads immediate entries of an already-opened confined directory descriptor without path-based
+/// syscalls, falling back to `statat(AT_SYMLINK_NOFOLLOW)` when `d_type` is `DT_UNKNOWN`.
+#[cfg(all(feature = "cli", unix))]
+pub(crate) fn read_dir_fd(dir_fd: BorrowedFd<'_>) -> Vec<(String, DirEntryKind)> {
+    let Ok(mut dir) = rustix::fs::Dir::read_from(dir_fd) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    while let Some(Ok(entry)) = dir.next() {
+        let raw_name = entry.file_name();
+        let bytes = raw_name.to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        let Ok(name) = std::str::from_utf8(bytes) else {
+            continue;
+        };
+        let kind = match entry.file_type() {
+            FileType::Directory => DirEntryKind::Dir,
+            FileType::RegularFile => DirEntryKind::File,
+            FileType::Unknown => {
+                match rustix::fs::statat(dir_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(st) => match FileType::from_raw_mode(st.st_mode as _) {
+                        FileType::Directory => DirEntryKind::Dir,
+                        FileType::RegularFile => DirEntryKind::File,
+                        _ => DirEntryKind::Other,
+                    },
+                    Err(_) => DirEntryKind::Other,
+                }
+            }
+            _ => DirEntryKind::Other,
+        };
+        out.push((name.to_owned(), kind));
+    }
+    out
 }
 
 /// Per-thread directory cursor that keeps the current folder chain open via `O_DIRECTORY |
@@ -455,6 +535,58 @@ impl<'a> DirCursor<'a> {
             Mode::empty(),
         )
         .ok()
+    }
+
+    /// Opens a regular file inside the project root with macOS `O_EVTONLY | O_NOFOLLOW | O_NONBLOCK`
+    /// strictly through confined parent directory descriptors for zero-latency `kqueue` watching.
+    #[cfg(all(feature = "cli", target_os = "macos"))]
+    pub(crate) fn open_event_file(&mut self, path: &str) -> Option<OwnedFd> {
+        const O_EVTONLY: u32 = 0x8000;
+        let (folder, name) = split_path(path);
+        let dirfd = self.enter(folder)?;
+        let fd = rustix::fs::openat(
+            dirfd,
+            name,
+            OFlags::from_bits_retain(O_EVTONLY)
+                | OFlags::NOFOLLOW
+                | OFlags::NONBLOCK
+                | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?;
+        let stat = rustix::fs::fstat(&fd).ok()?;
+        if FileType::from_raw_mode(stat.st_mode as _) != FileType::RegularFile {
+            return None;
+        }
+        Some(fd)
+    }
+
+    /// Returns whether any directory entry (regular file, symlink, FIFO, or dir) exists at `path`
+    /// inside the project root via confined `statat(AT_SYMLINK_NOFOLLOW)`.
+    #[cfg(all(feature = "cli", target_os = "macos"))]
+    pub(crate) fn entry_exists(&mut self, path: &str) -> bool {
+        let (folder, name) = split_path(path);
+        let Some(dirfd) = self.enter(folder) else {
+            return false;
+        };
+        rustix::fs::statat(dirfd, name, AtFlags::SYMLINK_NOFOLLOW).is_ok()
+    }
+
+    /// Opens a directory inside the project root (or the root itself when `folder` is empty) with
+    /// macOS `O_EVTONLY | O_DIRECTORY | O_NOFOLLOW` strictly through confined parent descriptors.
+    #[cfg(all(feature = "cli", target_os = "macos"))]
+    pub(crate) fn open_event_dir(&mut self, folder: &str) -> Option<OwnedFd> {
+        const O_EVTONLY: u32 = 0x8000;
+        let flags = OFlags::from_bits_retain(O_EVTONLY)
+            | OFlags::DIRECTORY
+            | OFlags::NOFOLLOW
+            | OFlags::CLOEXEC;
+        if folder.is_empty() {
+            return rustix::fs::openat(self.root, ".", flags, Mode::empty()).ok();
+        }
+        let (parent, name) = split_path(folder);
+        let dirfd = self.enter(parent)?;
+        rustix::fs::openat(dirfd, name, flags, Mode::empty()).ok()
     }
 
     /// Reads up to `budget.reserve(size)` bytes of a regular file inside the project into `bytes`.

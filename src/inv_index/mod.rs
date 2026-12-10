@@ -719,4 +719,12 @@ impl InvertedIndex {
         let live_base = self.base.doc_count.saturating_sub(self.dead_base.len());
         live_base + self.base.binary_count() + self.delta.len()
     }
+
+    /// Returns whether `path` is already tracked anywhere in this index (base, binary, or delta).
+    #[cfg(all(feature = "cli", unix))]
+    pub(crate) fn contains_known_path(&self, path: &str) -> bool {
+        self.base.find_doc(path).is_some()
+            || self.base.find_binary(path).is_some()
+            || self.delta.contains_key(path)
+    }
 }

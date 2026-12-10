@@ -21,10 +21,16 @@ const USAGE: &str = "\
 wherein: find the files of a project that a question is about
 
 Usage: wherein [options] [<question>... | -]
+       wherein serve --stdio [-C|--root <dir>] [--config <file>]
 
 Prints the text to put in front of a language model: a map of the project with what its files
 define and, within a budget, the parts of the best-matching files. Files that usually hold
 credentials are never read, and credential-shaped values are replaced.
+
+In `serve --stdio` mode, wherein runs a foreground persistent NDJSON session over stdin/stdout
+for agent harnesses (zero disk writes, zero background daemon, bounded in-memory inverted index
+with inline kqueue/inotify watching on macOS/Linux). Passing `-C`/`--root <dir>` pins the session
+to that single repository root (defaulting requests that omit `root` and rejecting other roots).
 
 Multi-line prompts, stack traces, or pasted source code can be passed as arguments or piped on
 stdin (retaining up to 64 KiB: the full input, or 32 KiB head + 32 KiB tail of longer logs,
@@ -274,6 +280,93 @@ fn summary(selection: &wherein::Selection) -> String {
     )
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct ServeArgs {
+    root: Option<PathBuf>,
+    config_path: Option<PathBuf>,
+}
+
+fn parse_serve(args: &[String]) -> Result<Option<ServeArgs>, String> {
+    let mut stdio = false;
+    let mut root: Option<PathBuf> = None;
+    let mut config_path: Option<PathBuf> = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                return Ok(None);
+            }
+            "--stdio" => stdio = true,
+            "-C" | "--root" => {
+                let Some(val) = iter.next() else {
+                    return Err("--root expects a directory".to_owned());
+                };
+                root = Some(PathBuf::from(val));
+            }
+            "--config" => {
+                let Some(val) = iter.next() else {
+                    return Err("--config expects a file path".to_owned());
+                };
+                config_path = Some(PathBuf::from(val));
+            }
+            other => {
+                if let Some(val) = other.strip_prefix("--root=") {
+                    if val.is_empty() {
+                        return Err("--root expects a directory".to_owned());
+                    }
+                    root = Some(PathBuf::from(val));
+                } else if let Some(val) = other.strip_prefix("--config=") {
+                    if val.is_empty() {
+                        return Err("--config expects a file path".to_owned());
+                    }
+                    config_path = Some(PathBuf::from(val));
+                } else {
+                    return Err(format!("unknown serve option {other}"));
+                }
+            }
+        }
+    }
+    if !stdio {
+        return Err("serve requires --stdio".to_owned());
+    }
+    Ok(Some(ServeArgs { root, config_path }))
+}
+
+fn run_serve(args: ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let config = match args.config_path {
+        Some(path) => Config::from_file(&path)?,
+        None => Config::default(),
+    };
+    wherein::stdio::serve(config, args.root)
+}
+
+fn is_serve_invocation(given: &[String]) -> bool {
+    if given.len() < 2 || given[0] != "serve" {
+        return false;
+    }
+    if given.len() == 2 && matches!(given[1].as_str(), "-h" | "--help") {
+        return true;
+    }
+    let mut skip_next = false;
+    for arg in &given[1..] {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if arg == "--" {
+            return false;
+        }
+        if arg == "--stdio" {
+            return true;
+        }
+        if matches!(arg.as_str(), "-C" | "--root" | "--config") {
+            skip_next = true;
+        }
+    }
+    false
+}
+
 fn main() -> ExitCode {
     let mut given = Vec::new();
     for argument in std::env::args_os().skip(1) {
@@ -284,6 +377,23 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         }
+    }
+    if is_serve_invocation(&given) {
+        return match parse_serve(&given[1..]) {
+            Ok(None) => ExitCode::SUCCESS,
+            Ok(Some(serve_args)) => match run_serve(serve_args) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) if is_broken_pipe(error.as_ref()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("wherein: {error}");
+                    ExitCode::FAILURE
+                }
+            },
+            Err(error) => {
+                eprintln!("wherein: {error}\n\n{USAGE}");
+                ExitCode::from(2)
+            }
+        };
     }
     match parse(given.into_iter()) {
         Ok(None) => ExitCode::SUCCESS,
@@ -513,5 +623,85 @@ mod tests {
         let (decoded, hit_cap) = read_stdin_head_tail(&mut cursor).expect("lossy decode");
         assert!(!hit_cap);
         assert!(decoded.contains("round_refund_cents"), "{decoded}");
+    }
+
+    #[test]
+    fn serve_subcommand_parses_stdio_root_and_config_and_stops_at_double_dash() {
+        let bare = parse_serve(&["--stdio".to_owned()])
+            .expect("ok")
+            .expect("some");
+        assert_eq!(
+            bare,
+            ServeArgs {
+                root: None,
+                config_path: None
+            }
+        );
+
+        let with_both = parse_serve(&[
+            "--stdio".to_owned(),
+            "--root".to_owned(),
+            "/tmp/repo".to_owned(),
+            "--config".to_owned(),
+            "/tmp/c.toml".to_owned(),
+        ])
+        .expect("ok")
+        .expect("some");
+        assert_eq!(
+            with_both,
+            ServeArgs {
+                root: Some(PathBuf::from("/tmp/repo")),
+                config_path: Some(PathBuf::from("/tmp/c.toml")),
+            }
+        );
+
+        let with_eq = parse_serve(&[
+            "--stdio".to_owned(),
+            "--root=/tmp/r2".to_owned(),
+            "--config=/tmp/c2.toml".to_owned(),
+        ])
+        .expect("ok")
+        .expect("some");
+        assert_eq!(
+            with_eq,
+            ServeArgs {
+                root: Some(PathBuf::from("/tmp/r2")),
+                config_path: Some(PathBuf::from("/tmp/c2.toml")),
+            }
+        );
+
+        assert!(parse_serve(&["--config".to_owned(), "/tmp/c.toml".to_owned()]).is_err());
+        assert!(parse_serve(&["--stdio".to_owned(), "--unknown".to_owned()]).is_err());
+
+        // Normal queries starting with "serve" (including `serve -- --stdio`) must not be hijacked.
+        for normal in [
+            &["serve", "static", "assets"][..],
+            &["serve", "static", "assets", "--list"][..],
+            &["serve", "static", "assets", "--agent"][..],
+            &["serve", "--json", "static", "assets"][..],
+            &["serve", "-n", "3", "static"][..],
+            &["serve", "--", "x"][..],
+            &["serve", "--", "--stdio"][..],
+            &["serve", "--config", "--stdio"][..],
+        ] {
+            let owned: Vec<String> = normal.iter().map(|s| (*s).to_owned()).collect();
+            assert!(!is_serve_invocation(&owned), "hijacked query: {normal:?}");
+        }
+        let parsed_double_dash = parse(["serve", "--", "--stdio"].into_iter().map(str::to_owned))
+            .expect("ok")
+            .expect("some");
+        assert_eq!(parsed_double_dash.question, "serve --stdio");
+
+        for serve_cmd in [
+            &["serve", "--stdio"][..],
+            &["serve", "--stdio", "--config", "/tmp/c.toml"][..],
+            &["serve", "--config", "/tmp/c.toml", "--stdio"][..],
+            &["serve", "--root", "/tmp/repo", "--stdio"][..],
+            &["serve", "--stdio", "-C", "/tmp/repo"][..],
+            &["serve", "--help"][..],
+        ] {
+            let owned: Vec<String> = serve_cmd.iter().map(|s| (*s).to_owned()).collect();
+            assert!(is_serve_invocation(&owned), "missed serve: {serve_cmd:?}");
+        }
     }
 }
