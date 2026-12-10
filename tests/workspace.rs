@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Multi-turn `Workspace` cache validation, focus prioritization, and 5,000-file cap tests.
+//! Multi-turn `Workspace` cache validation, focus prioritization, and large-repo indexing tests.
 
 mod common;
 
@@ -199,12 +199,16 @@ fn focused_paths_and_their_linked_neighbours_rank_first_cold_and_cached() {
 }
 
 #[test]
-fn files_beyond_5000_cap_are_reported_honestly() {
+fn repos_beyond_5000_files_are_indexed_with_full_coverage() {
     let dir = tempfile::tempdir().expect("tempdir");
-    // 5,200 docs files early in the alphabet + one real source file in `src/` that is 80 KiB
-    // with the target function near byte 70,000 (far past the old ~26 KiB equal-share limit).
+    // 5,200 docs files + one real source file in `src/` that is 80 KiB with the target function
+    // near byte 70,000: all 5,201 files must be indexed with zero omissions (under the 250,000 cap).
     let mut paths: Vec<String> = (0..5_200).map(|i| format!("docs/page_{i:04}.md")).collect();
     paths.push("src/refund.rs".to_owned());
+    fs::create_dir_all(dir.path().join("docs")).unwrap();
+    for i in 0..5_200 {
+        fs::write(dir.path().join(format!("docs/page_{i:04}.md")), "# doc\n").unwrap();
+    }
     fs::create_dir_all(dir.path().join("src")).unwrap();
     let mut big_src = String::new();
     for i in 0..1_200 {
@@ -223,18 +227,13 @@ fn files_beyond_5000_cap_are_reported_honestly() {
         Budget::AGENT,
     )
     .expect("gather");
-    assert_eq!(sel.omitted_files(), 201);
-    assert!(
-        sel.text()
-            .contains("201 files past the 5,000-file cap were not indexed"),
-        "{}",
-        sel.text()
-    );
+    assert_eq!(sel.omitted_files(), 0);
+    assert_eq!(sel.files().len(), 5_201);
     assert!(
         sel.seeds()
             .first()
             .is_some_and(|s| s.path == "src/refund.rs"),
-        "expected src/refund.rs to beat docs/ and be read past 26 KiB: {:?}",
+        "expected src/refund.rs to rank first across all 5,201 files: {:?}",
         sel.seeds()
     );
 

@@ -500,6 +500,51 @@ Why does DirCursor fail when round_refund_cents runs under retry_backoff?
     }
 
     #[test]
+    fn active_neighbour_scores_matches_full_graph_above_radix_threshold() {
+        let query = Query::new("billing_token", &HashSet::new());
+        let mut scratch = Scratch::default();
+        // 160 files with 90 active files (> RADIX_ACTIVE_THRESHOLD = 64) to exercise the compact
+        // radix-sorted unique-definition path and confirm bit-for-bit parity with the full graph.
+        let mut sources = Vec::with_capacity(160);
+        let mut direct = Vec::with_capacity(160);
+        let mut active = Vec::new();
+        for i in 0..160 {
+            let def_name = format!("unique_symbol_{i}");
+            let shared_name = format!("shared_symbol_{}", i % 50);
+            let next = (i + 1) % 160;
+            let prev = (i + 159) % 160;
+            let body = format!(
+                "fn {def_name}() {{ unique_symbol_{next}(); shared_symbol_{}(); }}",
+                prev % 50
+            );
+            let path = format!("src/f{i}.rs");
+            let names = [def_name.as_bytes(), shared_name.as_bytes()];
+            sources.push(Source {
+                size: body.len() as u64,
+                defines: defines(&names, &mut scratch),
+                hits: hits(&path, &names, &query, &mut scratch),
+                path,
+                scan: Some(scan(body.as_bytes(), &query, &mut scratch)),
+            });
+            if i < 90 {
+                direct.push(1.0 + (i as f64) * 0.25);
+                active.push(i);
+            } else {
+                direct.push(0.0);
+            }
+        }
+        let actual = active_neighbour_scores(&sources, &direct, &active);
+        let expected = full_neighbour_scores(&sources, &direct);
+        assert_eq!(actual.len(), expected.len());
+        for (i, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (a - e).abs() < 1e-12,
+                "file {i} mismatch: actual={a} expected={e}"
+            );
+        }
+    }
+
+    #[test]
     fn single_pass_scan_matches_repeated_and_three_letter_terms() {
         let query = Query::new("tax refund retry", &HashSet::new());
         let text =

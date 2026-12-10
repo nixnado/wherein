@@ -104,7 +104,7 @@ Options:
 - `--list[=<n>]` / `-n, --limit <n>`: Print up to the top `n` matching files (default 10, omitting
   `0.00`-score non-matches) with their scores and reasons. Bare `--list <n>` treats `1..=100` as
   the count so queries like `--list 404 error handling` do not swallow HTTP status codes. Warns on
-  `stderr` when a repository exceeds the 5,000-file cap.
+  `stderr` when a repository exceeds the 250,000-file cap.
 - `--json`: Emit structured JSON instead of text.
 - `-h, --help`, `-V, --version`: Print usage or version.
 
@@ -257,8 +257,8 @@ output for both repeated Q1 and a distinct follow-up Q2):
 |---|---|---|---|
 | Repo packers | `repomix`, `gitingest`, `files-to-prompt` | Pack whole repos into one prompt | Ranks and budgets per question, never dumps unrelated code, redacts secrets, marks omitted line spans |
 | Tree-sitter repo maps / search | `probe`, Aider ports | AST-accurate symbol graphs and code blocks | Pure safe Rust (`#![forbid(unsafe_code)]`), ~2.0 MiB macOS / ~2.2 MiB Linux binary, zero C grammars or persistent index, built-in symlink/credential/redaction boundary |
-| Vector / semantic indexers | Embedding DBs, RAG tools | Match concepts without shared words | Zero disk index, no model downloads or background daemon, instant freshness on uncommitted edits in tens of milliseconds |
-| Raw text search | `ripgrep` | Fastest exact regex search (no 5,000-file cap) | Combines path, definition, BM25, and symbol-link ranking into prompt-ready budgeted context with stated reasons |
+| Vector / semantic indexers | Embedding DBs, RAG tools | Match concepts without shared words | Zero disk index, no model downloads or background daemon, live freshness on uncommitted edits in tens of milliseconds |
+| Raw text search | `ripgrep` | Fastest exact regex search (unbounded file count) | Combines path, definition, BM25, and symbol-link ranking into prompt-ready budgeted context with stated reasons |
 
 From an agentic implementation standpoint, `wherein` is designed as a fast, deterministic **first hop** rather than a replacement for reading files or running exact search:
 
@@ -274,15 +274,16 @@ For side-by-side outputs, cross-OS latency (macOS, Linux, and Windows CI), anony
 
 - Definitions come from fast line scanners rather than full AST parsers, so unusual formatting can
   be missed. Ranking is lexical (identifiers and words), not semantic embeddings.
-- Up to 5,000 files are indexed per run. When a repository has more than 5,000 eligible files,
+- Up to 250,000 files are indexed per run. When a repository has more than 250,000 eligible files,
   `wherein` prioritizes production source code over tests/configs and docs/fixtures and balances
   across folder buckets (rather than dropping the end of the alphabet), and reports the exact
   omitted count in the project map header, `Selection::omitted_files()`, `RankReport::omitted_files`,
   and a warning on `stderr` in all CLI modes (including `--list`).
 - Files larger than 256 KiB are listed without reading their contents; binary files containing a
   NUL byte are skipped (neither listed nor read). Every readable file up to 256 KiB is read in full
-  while total bytes read stay within the 128 MiB budget; if a repository exceeds 128 MiB of
-  readable text, remaining files fall back to reading their first 2 KiB.
+  while total bytes read stay within the 256 MiB budget; if a repository exceeds 256 MiB of
+  readable text, remaining files fall back to reading their first guaranteed prefix (clamped so
+  total bytes read never exceed 256 MiB).
 - Tracked source packages using plain names (such as rustfmt's `tests/target/`, CPython's
   `Lib/venv/`, coverage.py's `coverage/`), capitalized folders (`lib/Target/X86/...`), and source
   files whose names contain words like `password` or `secret` (`src/password_reset.py`) stay

@@ -128,7 +128,7 @@ To test multi-line prompts, pasted source code, and stack traces beyond a one-li
 |---|---:|---:|---:|---:|---|
 | `wherein "<question>"` (ASK) | `54.4 ms` | `28.5 ms` | `9,693` | `2,423` | Folder-summarized map + exact matching file excerpt (`9.9 MiB` peak RSS on macOS) |
 | `wherein --agent "<question>"` | `54.0 ms` | `28.2 ms` | `2,873` | `718` | Ranked map + starting seeds |
-| `rg -i -c "refund\|retry\|backoff\|round"` | `47.1 ms` | `15.1 ms`* | `332` | `83` | Lower-bound match-count scan (requires known keywords; `rg` scans all files while `wherein` caps indexing at 5,000 files) |
+| `rg -i -c "refund\|retry\|backoff\|round"` | `47.1 ms` | `15.1 ms`* | `332` | `83` | Lower-bound match-count scan (requires known keywords; `rg` scans without a file-count cap while `wherein` caps indexing at 250,000 files) |
 | `probe search "refund round retry backoff" . --max-tokens 10000` | `290 ms` | `768 ms` | `510` | `127` | Found the exact 4-line `round_refund_cents` function via tree-sitter AST (4-word query hit only 1 file) |
 | `files-to-prompt .` | `304 ms` | `459 ms` | `49,484,272` | `12,371,068` | Fast raw dump; meant to be fed a pre-filtered list of paths |
 | `repomix --stdout .` | `1,483 ms` | `1,889 ms` | `49,511,864` | `12,377,966` | Full repo pack; far exceeds any model context window without `--include` |
@@ -144,7 +144,7 @@ In multi-turn Rust library sessions (`wherein::Workspace`, reproducible via `exa
 **Takeaway at 5,000 files:**
 - Whole-repo packers (`repomix`, `gitingest`, `files-to-prompt`) are not built to answer a question over a 5,000-file codebase without manual path filters; they emit 8.3M to 12.5M tokens.
 - `probe` shone in output precision on this benchmark: it located the exact 4-line AST function in `127 tokens` (`290 ms` on macOS, `768 ms` on Linux).
-- `ripgrep` was fastest when you already know the exact regex to search for, and has no 5,000-file cap.
+- `ripgrep` was fastest when you already know the exact regex to search for, and has no file-count cap.
 - `wherein` ran in `28.5 ms` cold-process on Linux (`54.4 ms` on macOS) while returning a budgeted map, ranked starting points, and redacted excerpts.
 
 ---
@@ -204,13 +204,13 @@ Comparing `wherein --agent` against interactive coding agents (such as Claude Co
 - **Turn-0 discovery / pre-fetch hook for agent harnesses:** `wherein --agent` works best as a deterministic first hop (`6 to 20 ms`, `~800 to 950 tokens`, zero LLM round-trips). It is especially effective in custom coding-agent harnesses, CI PR-review bots, automated issue triage, and stateless subagents that do not carry a persistent session or a hand-maintained `AGENTS.md`.
 - **One-shot context for models without file tools (`ASK` mode):** When a model cannot run shell or file tools itself, `ASK` mode produces a prompt-cache-stable project map plus line-numbered, secret-redacted excerpts in ~2k to 3.7k tokens.
 - **Safety boundary for untrusted repositories:** Embedded as a Rust library (`wherein::Workspace` for sub-20 ms stat-validated warm turns) or called as a CLI subprocess, `wherein` enforces symlink/FIFO confinement, credential-file filtering, 34-rule in-place redaction, control/Unicode-Tag stripping, and fence widening before any repository bytes enter the prompt.
-- **What `wherein` does not replace:** Once an agent knows the exact symbol or pattern it wants, `ripgrep` (`rg`) is faster for exact regex search and has no 5,000-file cap. When exact syntax-tree call graphs or type resolution are required, AST/LSP tools (`probe`, tree-sitter, language servers) are the right fit. And an interactive coding agent still reads the actual files directly before making edits: `wherein` narrows the search space quickly and safely; it does not replace reading the code.
+- **What `wherein` does not replace:** Once an agent knows the exact symbol or pattern it wants, `ripgrep` (`rg`) is faster for exact regex search and has no file-count cap. When exact syntax-tree call graphs or type resolution are required, AST/LSP tools (`probe`, tree-sitter, language servers) are the right fit. And an interactive coding agent still reads the actual files directly before making edits: `wherein` narrows the search space quickly and safely; it does not replace reading the code.
 
 ### C. When to choose which tool
 
 | If your workflow needs... | Best fit |
 |---|---|
-| Exact regex or literal string search at maximum speed (including repos well past 5,000 files) | **`ripgrep` (`rg`)** |
+| Exact regex or literal string search at maximum speed (unbounded file count) | **`ripgrep` (`rg`)** |
 | AST-accurate function/class extraction and boolean query syntax (`A AND B NOT C`) | **`probe`** |
 | Packing an entire small repo (or remote GitHub URL) into one prompt with token counts and tree-sitter compression | **`repomix`** |
 | Quick whole-repo prompt digest from a GitHub URL in Python | **`gitingest`** |

@@ -14,8 +14,8 @@ Instructions and engineering invariants for AI agents and contributors working o
 | `src/main.rs` | CLI (`wherein`), argument parsing, `--config`, bounded 64 KiB `stdin` prompt support (draining up to 64 MiB), JSON/text output |
 | `src/config.rs` | Explicit-only TOML-subset config parser (`Config`, `ConfigError`), additive path exclusions, span-aware custom redaction and exact-span `allow_redact` |
 | `src/git.rs` | Binary `.git/index` reader (v2/v3/v4, SHA-1) overlapped with `git ls-files --others` (`core.fsmonitor=false`, `core.untrackedCache=false`) |
-| `src/files.rs` | Path validation, built-in credential path blocking, lock/minified/snapshot/build-dir filtering, priority + folder-balanced 5,000-file cap |
-| `src/read.rs` | Confined parallel file reading (`RootDir`/`DirCursor` via `openat(O_DIRECTORY | O_NOFOLLOW)` and `O_NOFOLLOW | O_NONBLOCK` on Unix, pre-open reparse-point checks on Windows), shared 128 MiB `ReadBudget`, guided self-scheduling (`parallel_filter_map_indexed`) |
+| `src/files.rs` | Path validation, built-in credential path blocking, lock/minified/snapshot/build-dir filtering, priority + folder-balanced 250,000-file cap |
+| `src/read.rs` | Confined parallel file reading (`RootDir`/`DirCursor` via `openat(O_DIRECTORY | O_NOFOLLOW)` and `O_NOFOLLOW | O_NONBLOCK` on Unix, pre-open reparse-point checks on Windows), shared 256 MiB `ReadBudget`, guided self-scheduling (`parallel_filter_map_indexed` / `parallel_filter_map_io`) |
 | `src/definitions.rs` & `src/definitions/languages.rs` | Zero-regex hand-written byte line scanners for 24 language families (verified against reference regexes in tests) |
 | `src/index.rs` | Single-pass parallel indexing without keeping file text in memory |
 | `src/rank/` (`mod.rs`, `stem.rs`, `query.rs`, `scan.rs`, `graph.rs`) | Plural stemming & tokenization (`stem.rs`), prompt term extraction & prefix masks (`query.rs`), raw-byte SWAR/unrolled scanner with L1 `SeenTable` (`scan.rs`), active-set & compact radix-indexed link graph (`graph.rs`), BM25 & reason selection (`mod.rs`) |
@@ -42,7 +42,7 @@ Instructions and engineering invariants for AI agents and contributors working o
 - **Additive exclusions and exact-span allowlists:** User `ignore_paths`/`ignore_regex` may only exclude additional paths; they can never un-exclude built-in credential files (`.env`, `.pem`, `credentials.json`, etc.). `allow_redact` must accept exact literals only (never regexes) and only skip a redaction span when the allowed literal completely encloses it (`allow_start <= start && end <= allow_end`).
 - **Strip controls before redaction:** Always strip ANSI CSI/OSC escapes, control chars, Unicode Tag smuggling (`U+E0000..=U+E007F`), zero-width invisibles, and Bidi overrides **before** running secret redaction so injected bytes cannot break `\b` word boundaries.
 - **Collision-free fences:** File boundaries (`<<<FILE ...>>>` / `<<<END FILE>>>`) must widen automatically (`fence_for_file`) over both path and content, and `plain()` must reject `<`, `>`, control chars, and Unicode Tag/Bidi smuggling in paths so filenames cannot close or forge file boundaries.
-- **Bounded inputs everywhere:** Keep hard size bounds on `.git/index` (`256 MiB`, preallocation bounded by `bytes.len() / MIN_INDEX_ENTRY_BYTES`), `.git/config` (`64 KiB`), config files (`64 KiB`), piped `stdin` prompts (`64 KiB`), query text (`16,000` chars head+tail), and per-file reads (`256 KiB` / `128 MiB` total / `5,000` files).
+- **Bounded inputs everywhere:** Keep hard size bounds on `.git/index` (`256 MiB`, preallocation bounded by `bytes.len() / MIN_INDEX_ENTRY_BYTES`), `.git/config` (`64 KiB`), config files (`64 KiB`), piped `stdin` prompts (`64 KiB`), query text (`16,000` chars head+tail), and per-file reads (`256 KiB` / `256 MiB` total / `250,000` files).
 
 ### 3. Regex and redaction policy
 - **Greedy vs. non-greedy:**

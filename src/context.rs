@@ -223,9 +223,10 @@ fn map_text(
     } = options;
     let mut text = if omitted_files > 0 {
         format!(
-            "Project map: {} of {} files ({omitted_files} files past the 5,000-file cap were not indexed).{}\n",
+            "Project map: {} of {} files ({omitted_files} files past the {}-file cap were not indexed).{}\n",
             order.len(),
             order.len() + omitted_files,
+            crate::files::MAX_LISTED,
             if outlined > 0 {
                 " Most relevant to the question first, then what the most relevant files define and the line each starts on."
             } else {

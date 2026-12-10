@@ -9,17 +9,18 @@ use rustc_hash::FxHashSet;
 use crate::{
     Config, Error, Files,
     definitions::each_definition_bytes,
-    files::{project_files_with_config_counted, select_bounded},
+    files::{MAX_LISTED, project_files_with_config_counted, select_bounded},
     git::{self, Listing},
     rank,
-    read::{ReadBudget, ReadOutcome, RootDir, parallel_filter_map_indexed},
+    read::{ReadBudget, ReadOutcome, RootDir, parallel_filter_map_io},
 };
 
-/// Minimum bytes guaranteed to every file even if a repository exceeds [`MAX_TOTAL_READ`].
+/// Minimum bytes guaranteed to every file even if a repository exceeds [`MAX_TOTAL_READ`]
+/// (clamped down to `MAX_TOTAL_READ / file_count` when needed so total reads stay bounded).
 pub(crate) const MIN_READ_BYTES: usize = 2 * 1024;
 /// What is read of the whole project, at most. Every file up to 256 KiB is read in full while
 /// total bytes read stay within this cap.
-pub(crate) const MAX_TOTAL_READ: usize = 128 * 1024 * 1024;
+pub(crate) const MAX_TOTAL_READ: usize = 256 * 1024 * 1024;
 
 /// What the index keeps of a file. Not its text: ranking needs only counts and names, and the few
 /// files that are shown are read again.
@@ -79,7 +80,21 @@ pub(crate) fn load_with_config(
     if untracked.is_empty() {
         return Ok((query, sources, tracked_omitted));
     }
-    // The files of both lists, bounded with the same priority + folder-balanced cap.
+    // Fast path when combined tracked + untracked fits within MAX_LISTED: avoids cloning all
+    // tracked paths into `every` and building an `FxHashSet` of every path.
+    if tracked.len().saturating_add(untracked.len()) <= MAX_LISTED {
+        let unique_untracked: Vec<String> = untracked
+            .into_iter()
+            .filter(|path| tracked.binary_search(path).is_err())
+            .collect();
+        if !unique_untracked.is_empty() {
+            sources.extend(index(root, &unique_untracked, &query, &budget));
+            sources.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        }
+        let total_omitted = tracked_omitted.saturating_add(untracked_omitted);
+        return Ok((query, sources, total_omitted));
+    }
+    // Fallback when combined files exceed MAX_LISTED: apply priority + folder-balanced cap.
     let mut every: Vec<String> = tracked.iter().chain(&untracked).cloned().collect();
     every.sort_unstable();
     every.dedup();
@@ -87,7 +102,7 @@ pub(crate) fn load_with_config(
     let kept: FxHashSet<&str> = selected.iter().map(String::as_str).collect();
     let untracked: Vec<String> = untracked
         .into_iter()
-        .filter(|path| kept.contains(path.as_str()))
+        .filter(|path| kept.contains(path.as_str()) && tracked.binary_search(path).is_err())
         .collect();
     sources.retain(|source| kept.contains(source.path.as_str()));
     sources.extend(index(root, &untracked, &query, &budget));
@@ -144,7 +159,7 @@ fn index(root: &Path, paths: &[String], query: &rank::Query, budget: &ReadBudget
     let Some(root_dir) = RootDir::open(root) else {
         return Vec::new();
     };
-    parallel_filter_map_indexed(
+    parallel_filter_map_io(
         paths,
         || (Vec::new(), rank::Scratch::default(), root_dir.cursor()),
         |(bytes, scratch, cursor), _pos, path| {

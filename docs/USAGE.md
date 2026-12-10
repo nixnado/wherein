@@ -51,7 +51,7 @@ wherein --agent - < bug_report.txt
 | `-C, --root <dir>` | Path to the Git repository (defaults to the current directory `.`). The CLI requires a Git repository; use the Rust library with `Files::Listed` for non-Git folders. |
 | `--config <file>` | Explicit TOML config file for extra path exclusions and custom redaction rules (never auto-loaded from inside the target repository). |
 | `--agent` | Agent mode: outputs the relevance-ordered map, file outlines with line numbers, and up to 5 likely places to start with reasons. Attaches **no** file bodies (for agents that read files themselves). |
-| `--list[=<n>]` | Print up to the top `n` matching files (default `10`, omitting `0.00`-score non-matches) with their scores and reasons instead of building prompt text. Bare `--list <n>` accepts `1..=100` so queries like `--list 404 error handling` search for `"404 error handling"`. Warns on `stderr` if files were omitted past the 5,000-file cap. |
+| `--list[=<n>]` | Print up to the top `n` matching files (default `10`, omitting `0.00`-score non-matches) with their scores and reasons instead of building prompt text. Bare `--list <n>` accepts `1..=100` so queries like `--list 404 error handling` search for `"404 error handling"`. Warns on `stderr` if files were omitted past the 250,000-file cap. |
 | `-n, --limit <n>` | Explicit file count for `--list` mode (accepts any number and implies `--list`). |
 | `--json` | Emit pretty-printed JSON instead of plain text (works with default mode, `--agent`, and `--list`). Closed pipes (for example piping `--json` into `head`) exit `0`. |
 | `--` | Treat all remaining arguments as part of the question. |
@@ -456,5 +456,5 @@ Harnesses that also read or filter files on their own can call `wherein`'s expor
 ## Reminder on safety and limits
 
 - `wherein` never makes network calls and never writes an index to disk.
-- At most 5,000 files are indexed per call (prioritizing source code and balanced across folders when a repository exceeds the cap); if more eligible files exist, the map header, `Selection::omitted_files()`, `RankReport::omitted_files`, and a warning on CLI `stderr` report how many were skipped. Files larger than 256 KiB are listed without reading their contents; binary files containing a NUL byte are skipped (neither listed nor read). Every readable file up to 256 KiB is read in full while total bytes read stay within the 128 MiB budget.
+- At most 250,000 files are indexed per call (prioritizing source code and balanced across folders when a repository exceeds the cap); if more eligible files exist, the map header, `Selection::omitted_files()`, `RankReport::omitted_files`, and a warning on CLI `stderr` report how many were skipped. Files larger than 256 KiB are listed without reading their contents; binary files containing a NUL byte are skipped (neither listed nor read). Every readable file up to 256 KiB is read in full while total bytes read stay within the 256 MiB budget.
 - Credential filtering and secret redaction are best-effort pattern matching, not a security guarantee. Always review output before sending it to an external model or service.

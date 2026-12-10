@@ -92,13 +92,12 @@ pub(super) fn neighbour_scores(uses: &[Vec<u32>], scores: &[f64]) -> Vec<f64> {
         .collect()
 }
 
-/// Full link-graph neighbour scores when many files have non-zero direct scores.
-/// Uses a compact radix-indexed flat `(fingerprint, file_index)` table (~12 bytes/definition +
-/// 256 KiB prefix index) instead of a large hash map so dense repositories stay low-memory.
-pub(super) fn full_neighbour_scores(sources: &[Source], direct: &[f64]) -> Vec<f64> {
+/// Builds the compact radix-indexed flat definition table containing only symbols defined by
+/// `1..=Owners::MOST` files across `sources`. Returns `(defs, starts)`.
+fn build_unique_defs(sources: &[Source]) -> (Vec<(u64, u32)>, Vec<u32>) {
     let total_defs: usize = sources.iter().map(|s| s.defines.len()).sum();
     if total_defs == 0 {
-        return vec![0.0; sources.len()];
+        return (Vec::new(), Vec::new());
     }
     let defines: Vec<&[u64]> = sources.iter().map(|source| &*source.defines).collect();
     let mut defs = bucket_sorted_definitions(&defines, total_defs);
@@ -120,15 +119,51 @@ pub(super) fn full_neighbour_scores(sources: &[Source], direct: &[f64]) -> Vec<f
     }
     defs.truncate(write);
     if defs.is_empty() {
-        return vec![0.0; sources.len()];
+        return (Vec::new(), Vec::new());
     }
-
     let mut starts = vec![0u32; BUCKETS + 1];
     for &(print, _) in &defs {
         starts[bucket_of(print) + 1] += 1;
     }
     for i in 1..starts.len() {
         starts[i] += starts[i - 1];
+    }
+    (defs, starts)
+}
+
+#[inline]
+fn lookup_def_slice<'a>(defs: &'a [(u64, u32)], starts: &[u32], print: u64) -> &'a [(u64, u32)] {
+    let bucket = bucket_of(print);
+    let slice = &defs[starts[bucket] as usize..starts[bucket + 1] as usize];
+    if slice.is_empty() {
+        return &[];
+    }
+    let pos = if slice.len() <= 16 {
+        let mut i = 0;
+        while i < slice.len() && slice[i].0 < print {
+            i += 1;
+        }
+        i
+    } else {
+        slice.partition_point(|&(p, _)| p < print)
+    };
+    if pos >= slice.len() || slice[pos].0 != print {
+        return &[];
+    }
+    let mut end = pos + 1;
+    while end < slice.len() && slice[end].0 == print {
+        end += 1;
+    }
+    &slice[pos..end]
+}
+
+/// Full link-graph neighbour scores when many files have non-zero direct scores.
+/// Uses a compact radix-indexed flat `(fingerprint, file_index)` table (~16 bytes/definition +
+/// 256 KiB prefix index) instead of a large hash map so dense repositories stay low-memory.
+pub(super) fn full_neighbour_scores(sources: &[Source], direct: &[f64]) -> Vec<f64> {
+    let (defs, starts) = build_unique_defs(sources);
+    if defs.is_empty() {
+        return vec![0.0; sources.len()];
     }
 
     let uses: Vec<Vec<u32>> = crate::read::parallel(
@@ -138,24 +173,8 @@ pub(super) fn full_neighbour_scores(sources: &[Source], direct: &[f64]) -> Vec<f
             let mut files: Vec<u32> = Vec::new();
             if let Some(scan) = &source.scan {
                 for &print in scan.identifiers.iter() {
-                    let bucket = bucket_of(print);
-                    let slice = &defs[starts[bucket] as usize..starts[bucket + 1] as usize];
-                    if slice.is_empty() {
-                        continue;
-                    }
-                    let pos = if slice.len() <= 16 {
-                        let mut i = 0;
-                        while i < slice.len() && slice[i].0 < print {
-                            i += 1;
-                        }
-                        i
-                    } else {
-                        slice.partition_point(|&(p, _)| p < print)
-                    };
-                    let mut i = pos;
-                    while i < slice.len() && slice[i].0 == print {
-                        files.push(slice[i].1);
-                        i += 1;
+                    for &(_, owner) in lookup_def_slice(&defs, &starts, print) {
+                        files.push(owner);
                     }
                 }
             }
@@ -200,6 +219,11 @@ fn bucket_sorted_definitions(defines: &[&[u64]], total_defs: usize) -> Vec<(u64,
     defs
 }
 
+/// Threshold above which [`active_neighbour_scores`] uses the compact radix definition table
+/// instead of a per-identifier `candidates` hash map, avoiding 50–320 MiB transient hash-map
+/// spikes on large repositories while keeping tiny active sets (`<= 64` files) zero-allocation.
+const RADIX_ACTIVE_THRESHOLD: usize = 64;
+
 /// Exact neighbour scores computed using only the active set `S = { j | direct[j] > 0 }`.
 /// Because files with `direct == 0` contribute 0 to every neighbour sum, only edges incident to
 /// `S` can affect any file's neighbour score.
@@ -208,28 +232,119 @@ pub(super) fn active_neighbour_scores(
     direct: &[f64],
     active: &[usize],
 ) -> Vec<f64> {
+    if active.len() > RADIX_ACTIVE_THRESHOLD {
+        return active_neighbour_scores_radix(sources, direct, active);
+    }
+    active_neighbour_scores_small(sources, direct, active)
+}
+
+#[derive(Default, Clone, Copy)]
+struct ActiveSlots {
+    slots: [u32; Owners::MOST],
+    len: u8,
+}
+
+impl ActiveSlots {
+    #[inline]
+    fn push(&mut self, slot: u32) {
+        if (self.len as usize) < Owners::MOST {
+            self.slots[self.len as usize] = slot;
+            self.len += 1;
+        }
+    }
+    #[inline]
+    fn as_slice(&self) -> &[u32] {
+        &self.slots[..self.len as usize]
+    }
+}
+
+fn active_neighbour_scores_radix(sources: &[Source], direct: &[f64], active: &[usize]) -> Vec<f64> {
+    let count = sources.len();
+    let (defs, starts) = build_unique_defs(sources);
+    if defs.is_empty() {
+        return vec![0.0; count];
+    }
+
+    let mut active_edges: Vec<(u32, u32)> = if active.len() >= 256 {
+        let per_active = crate::read::parallel_indexed(
+            active,
+            || (),
+            |(), slot, &file| {
+                let mut edges = Vec::new();
+                if let Some(scan) = &sources[file].scan {
+                    let slot = slot as u32;
+                    for &print in scan.identifiers.iter() {
+                        for &(_, owner) in lookup_def_slice(&defs, &starts, print) {
+                            if owner as usize != file {
+                                edges.push((owner, slot));
+                            }
+                        }
+                    }
+                }
+                edges
+            },
+        );
+        let total: usize = per_active.iter().map(Vec::len).sum();
+        let mut flat = Vec::with_capacity(total);
+        for chunk in per_active {
+            flat.extend(chunk);
+        }
+        flat
+    } else {
+        let mut edges = Vec::new();
+        for (slot, &file) in active.iter().enumerate() {
+            if let Some(scan) = &sources[file].scan {
+                let slot = slot as u32;
+                for &print in scan.identifiers.iter() {
+                    for &(_, owner) in lookup_def_slice(&defs, &starts, print) {
+                        if owner as usize != file {
+                            edges.push((owner, slot));
+                        }
+                    }
+                }
+            }
+        }
+        edges
+    };
+    active_edges.sort_unstable();
+    active_edges.dedup();
+
+    let mut active_slot = vec![u32::MAX; count];
+    for (slot, &file) in active.iter().enumerate() {
+        active_slot[file] = slot as u32;
+    }
+    let mut defined_by_active: FxHashMap<u64, ActiveSlots> = FxHashMap::default();
+    let mut read = 0usize;
+    while read < defs.len() {
+        let print = defs[read].0;
+        let mut end = read + 1;
+        while end < defs.len() && defs[end].0 == print {
+            end += 1;
+        }
+        let mut slots = ActiveSlots::default();
+        for &(_, owner) in &defs[read..end] {
+            let slot = active_slot[owner as usize];
+            if slot != u32::MAX {
+                slots.push(slot);
+            }
+        }
+        if slots.len > 0 {
+            defined_by_active.insert(print, slots);
+        }
+        read = end;
+    }
+    drop(defs);
+    drop(starts);
+    drop(active_slot);
+
+    finish_active_neighbours(sources, direct, active, active_edges, defined_by_active)
+}
+
+fn active_neighbour_scores_small(sources: &[Source], direct: &[f64], active: &[usize]) -> Vec<f64> {
     #[derive(Default)]
     struct Candidate {
         owners: Owners,
         defined_by_active: bool,
-    }
-    #[derive(Default, Clone, Copy)]
-    struct ActiveSlots {
-        slots: [u32; Owners::MOST],
-        len: u8,
-    }
-    impl ActiveSlots {
-        #[inline]
-        fn push(&mut self, slot: u32) {
-            if (self.len as usize) < Owners::MOST {
-                self.slots[self.len as usize] = slot;
-                self.len += 1;
-            }
-        }
-        #[inline]
-        fn as_slice(&self) -> &[u32] {
-            &self.slots[..self.len as usize]
-        }
     }
 
     let count = sources.len();
@@ -298,6 +413,17 @@ pub(super) fn active_neighbour_scores(
         }
     }
 
+    finish_active_neighbours(sources, direct, active, active_edges, defined_by_active)
+}
+
+fn finish_active_neighbours(
+    sources: &[Source],
+    direct: &[f64],
+    active: &[usize],
+    active_edges: Vec<(u32, u32)>,
+    defined_by_active: FxHashMap<u64, ActiveSlots>,
+) -> Vec<f64> {
+    let count = sources.len();
     if defined_by_active.is_empty() {
         let mut neighbours = vec![0.0; count];
         for &(owner, slot) in &active_edges {
