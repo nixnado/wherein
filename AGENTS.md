@@ -19,9 +19,10 @@ Instructions and engineering invariants for AI agents and contributors working o
 | `src/definitions.rs` & `src/definitions/languages.rs` | Zero-regex hand-written byte line scanners for 24 language families (verified against reference regexes in tests) |
 | `src/index.rs` | Single-pass parallel indexing without keeping file text in memory |
 | `src/rank/` (`mod.rs`, `stem.rs`, `query.rs`, `scan.rs`, `graph.rs`) | Plural stemming & tokenization (`stem.rs`), prompt term extraction & prefix masks (`query.rs`), raw-byte SWAR/unrolled scanner with L1 `SeenTable` (`scan.rs`), active-set & compact radix-indexed link graph (`graph.rs`), BM25 & reason selection (`mod.rs`) |
-| `src/workspace.rs` | Stat-validated in-memory multi-turn session cache (`Workspace`) with 256-bit per-file `term_bloom` and `def_bloom` filters |
+| `src/inv_index/` (`mod.rs`, `build.rs`, `delta.rs`, `query.rs`, `tests.rs`) | Compact, RAM-bounded in-memory inverted index and CSR link graph with delta overlay and bit-for-bit cold parity (zero disk I/O) |
+| `src/workspace.rs` | Stat-validated in-memory multi-turn session cache (`Workspace`) backed by `InvertedIndex` with `with_max_memory_bytes` / `memory_bytes` and cold fallback |
 | `src/excerpt.rs` | Budgeted file excerpting with exact omitted line ranges (`[... lines X-Y not shown ...]`) |
-| `src/context.rs` | Prompt assembly, ANSI/control/Unicode-Tag/Bidi stripping before redaction, collision-free fence widening (`fence_for_file`) |
+| `src/context.rs` | Single-source-of-truth prompt assembly (`render_selection`, `render_ask_map`), ANSI/control/Unicode-Tag/Bidi stripping before redaction, collision-free fence widening (`fence_for_file`) |
 | `src/redact/` (`mod.rs`, `scanners.rs`) | 34 built-in secret redaction rules: 30 fixed-shape rules gated by a single-pass Teddy SIMD `aho-corasick` prefilter + lazy `OnceLock<Regex>` (`mod.rs`), plus zero-regex prefilters and scanners for bare Bearer, code-aware sensitive assignments (snake/camel/Pascal keys), quoted keys in calls/hashes/subscripts, and markup elements (`scanners.rs`) |
 | `tests/` (`ranking.rs`, `security.rs`, `workspace.rs`, `config.rs`, `cli.rs`, `common/mod.rs`) | Focused end-to-end integration test suites covering ranking, security boundaries, `Workspace` caching, `--config`, and CLI contracts |
 

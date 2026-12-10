@@ -59,6 +59,7 @@ mod excerpt;
 mod files;
 mod git;
 mod index;
+mod inv_index;
 mod rank;
 mod read;
 pub mod redact;
@@ -174,6 +175,24 @@ fn is_zero(value: &usize) -> bool {
 }
 
 impl Selection {
+    pub(crate) fn from_parts(
+        text: String,
+        map_bytes: usize,
+        attached: Vec<Attached>,
+        files: Vec<String>,
+        seeds: Vec<Seed>,
+        omitted_files: usize,
+    ) -> Self {
+        Self {
+            text,
+            map_bytes,
+            attached,
+            files,
+            seeds,
+            omitted_files,
+        }
+    }
+
     /// The text to put in front of the model. Empty when the project has no files.
     pub fn text(&self) -> &str {
         &self.text

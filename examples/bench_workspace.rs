@@ -62,7 +62,7 @@ fn bench_one(dir: &Path) {
     listed_q2_times.sort_by(f64::total_cmp);
 
     println!(
-        "{:<28} files:{:4}  cold:{:5.2}ms  warm(Git,Q1):{:5.2}ms  warm(Git,Q2):{:5.2}ms (med {:5.2})  warm(Listed,Q2):{:5.2}ms (med {:5.2})  identical:true",
+        "{:<28} files:{:5}  cold:{:6.2}ms  warm(Git,Q1):{:5.2}ms  warm(Git,Q2):{:5.2}ms (med {:5.2})  warm(Listed,Q2):{:5.2}ms (med {:5.2})  mem:{:5.1}MiB  identical:true",
         dir.display(),
         cold_q1.files().len(),
         cold_times[0],
@@ -71,6 +71,7 @@ fn bench_one(dir: &Path) {
         git_q2_times[RUNS / 2],
         listed_q2_times[0],
         listed_q2_times[RUNS / 2],
+        ws.memory_bytes() as f64 / (1024.0 * 1024.0),
     );
 }
 

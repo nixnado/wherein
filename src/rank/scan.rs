@@ -42,6 +42,15 @@ impl Frequencies {
     pub(crate) fn as_mut_slice(&mut self) -> &mut [u32] {
         &mut self.values[..usize::from(self.len)]
     }
+
+    #[inline]
+    pub(crate) fn iter_nonzero(&self) -> impl Iterator<Item = (usize, u32)> + '_ {
+        self.as_slice()
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(_, freq)| freq > 0)
+    }
 }
 
 /// What one file's text says about a question: how often each question term appears, how many
@@ -91,10 +100,10 @@ impl CachedScan {
 /// done on the thread that reads the file.
 pub(crate) struct Hits {
     /// Bitmask of query terms matched by the file's path.
-    pub(super) path: u32,
+    pub(crate) path: u32,
     /// Sparse list of `(term_index, definition_name, is_exact)` for matched definitions.
     /// Empty (zero heap allocations) for the vast majority of files.
-    pub(super) definition: Vec<(u8, String, bool)>,
+    pub(crate) definition: Vec<(u8, String, bool)>,
 }
 
 #[derive(Clone, Copy)]

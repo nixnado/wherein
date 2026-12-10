@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Multi-turn `Workspace` cache validation, focus prioritization, and large-repo indexing tests.
+//! Multi-turn `Workspace` cache validation, focus prioritization, and 5,000-file cap tests.
 
 mod common;
 
@@ -202,7 +202,7 @@ fn focused_paths_and_their_linked_neighbours_rank_first_cold_and_cached() {
 fn repos_beyond_5000_files_are_indexed_with_full_coverage() {
     let dir = tempfile::tempdir().expect("tempdir");
     // 5,200 docs files + one real source file in `src/` that is 80 KiB with the target function
-    // near byte 70,000: all 5,201 files must be indexed with zero omissions (under the 250,000 cap).
+    // near byte 70,000: all 5,201 files must be indexed with zero omissions.
     let mut paths: Vec<String> = (0..5_200).map(|i| format!("docs/page_{i:04}.md")).collect();
     paths.push("src/refund.rs".to_owned());
     fs::create_dir_all(dir.path().join("docs")).unwrap();
@@ -247,4 +247,113 @@ fn repos_beyond_5000_files_are_indexed_with_full_coverage() {
         )
         .expect("ws gather");
     assert_eq!(ws_sel, sel);
+}
+
+#[test]
+fn workspace_matches_cold_on_binary_missing_and_untracked_extensions() {
+    // 1. Binary-only extension (`logo.png`) + 2. listed-but-missing extension (`db/schema.csv`)
+    // + 3. untracked-only extension (`notes.sql` while tracked files exist).
+    let directory = project(&[
+        (
+            "src/a.rs",
+            "pub fn export_blurry_handler() { /* png csv sql export */ }\n",
+        ),
+        (
+            "src/b.rs",
+            "pub fn schema_exporter() { /* csv schema export */ }\n",
+        ),
+    ]);
+    let root = directory.path();
+    fs::create_dir_all(root.join("assets")).unwrap();
+    fs::write(root.join("assets/logo.png"), b"\x89PNG\r\n\x1a\n\0binary").unwrap();
+    fs::create_dir_all(root.join("db")).unwrap();
+    fs::write(root.join("db/schema.csv"), "id,name\n1,demo\n").unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "init"]);
+    // Remove `db/schema.csv` from disk while leaving it listed in `.git/index`.
+    fs::remove_file(root.join("db/schema.csv")).unwrap();
+    // Add an untracked `.sql` file while tracked files exist.
+    fs::write(
+        root.join("notes.sql"),
+        "SELECT * FROM export_jobs WHERE slow = 1;\n",
+    )
+    .unwrap();
+
+    let mut ws = wherein::Workspace::open(root).unwrap();
+    for question in [
+        "why is the png export blurry",
+        "csv schema export broken",
+        "sql export is slow",
+    ] {
+        let cold_rank = wherein::rank(root, Files::Git, question).unwrap();
+        let warm_rank = ws.rank(Files::Git, question).unwrap();
+        assert_eq!(warm_rank, cold_rank, "rank parity failed for {question:?}");
+
+        let cold_sel = wherein::gather(root, Files::Git, question, Budget::ASK).unwrap();
+        let warm_sel = ws.gather(Files::Git, question, Budget::ASK).unwrap();
+        assert_eq!(warm_sel, cold_sel, "gather parity failed for {question:?}");
+    }
+}
+
+#[test]
+fn workspace_respects_max_memory_bytes_and_falls_back_to_cold() {
+    let directory = project(&[
+        (
+            "src/refund.rs",
+            "pub fn refund_settlement(cents: u64) -> u64 { round_half_up(cents) }\n",
+        ),
+        (
+            "src/money.rs",
+            "pub fn round_half_up(cents: u64) -> u64 { cents }\n",
+        ),
+    ]);
+    let root = directory.path();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "init"]);
+
+    let cold_sel = wherein::gather(root, Files::Git, "refund_settlement", Budget::ASK).unwrap();
+    let cold_rank = wherein::rank(root, Files::Git, "refund_settlement").unwrap();
+
+    // 1. Zero cap disables caching and returns identical results.
+    let mut zero_ws = wherein::Workspace::open(root)
+        .unwrap()
+        .with_max_memory_bytes(0);
+    assert_eq!(
+        zero_ws
+            .gather(Files::Git, "refund_settlement", Budget::ASK)
+            .unwrap(),
+        cold_sel
+    );
+    assert_eq!(
+        zero_ws.rank(Files::Git, "refund_settlement").unwrap(),
+        cold_rank
+    );
+    assert_eq!(zero_ws.cached_files(), 0);
+    assert_eq!(zero_ws.memory_bytes(), 0);
+
+    // 2. Tiny cap (128 bytes) forces graceful cold fallback with zero retained index memory.
+    let mut tiny_ws = wherein::Workspace::open(root)
+        .unwrap()
+        .with_max_memory_bytes(128);
+    assert_eq!(
+        tiny_ws
+            .gather(Files::Git, "refund_settlement", Budget::ASK)
+            .unwrap(),
+        cold_sel
+    );
+    assert_eq!(tiny_ws.cached_files(), 0);
+    assert_eq!(tiny_ws.memory_bytes(), 0);
+
+    // 3. Generous cap retains the in-memory index and reports non-zero heap bytes.
+    let mut roomy_ws = wherein::Workspace::open(root)
+        .unwrap()
+        .with_max_memory_bytes(64 * 1024 * 1024);
+    assert_eq!(
+        roomy_ws
+            .gather(Files::Git, "refund_settlement", Budget::ASK)
+            .unwrap(),
+        cold_sel
+    );
+    assert!(roomy_ws.cached_files() >= 2);
+    assert!(roomy_ws.memory_bytes() > 0);
 }

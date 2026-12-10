@@ -316,9 +316,10 @@ use std::path::Path;
 use wherein::{Budget, Files, Workspace};
 
 fn run_agent_session(repo: &Path) -> Result<(), wherein::Error> {
-    let mut ws = Workspace::open(repo)?;
+    let mut ws = Workspace::open(repo)?
+        .with_max_memory_bytes(256 * 1024 * 1024);
 
-    // Turn 1: reads and caches compact per-file metadata (no raw file text kept in RAM).
+    // Turn 1: builds a compact, query-independent inverted index in memory (no raw file text).
     let turn1 = ws.gather(Files::Git, "where are refunds rounded", Budget::AGENT)?;
     println!("Turn 1 seeds: {:?}", turn1.seeds());
 
@@ -329,12 +330,13 @@ fn run_agent_session(repo: &Path) -> Result<(), wherein::Error> {
 
     // Optional inspection / reset:
     let _count = ws.cached_files();
+    let _bytes = ws.memory_bytes();
     ws.clear();
     Ok(())
 }
 ```
 
-`Workspace` guarantees the same output as cold `wherein::gather` / `wherein::rank`, never stores raw file text in memory, and never writes anything to disk.
+`Workspace` guarantees the same output as cold `wherein::gather` / `wherein::rank`, never stores raw file text in memory, and never writes anything to disk. When `with_max_memory_bytes` is set and an index build or compaction would exceed the limit, `Workspace` drops its cache and transparently falls back to stateless cold scanning.
 
 ### 3. Prioritizing specific files or folders (`gather_focused` and `rank_focused`)
 

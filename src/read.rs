@@ -906,6 +906,17 @@ pub(crate) fn parallel_indexed<T: Sync, S, R: Send>(
     })
 }
 
+/// Like [`parallel_indexed`], capped at [`MAX_IO_THREADS`] for filesystem-heavy passes.
+pub(crate) fn parallel_indexed_io<T: Sync, S, R: Send>(
+    items: &[T],
+    state: impl Fn() -> S + Sync,
+    work: impl Fn(&mut S, usize, &T) -> R + Sync,
+) -> Vec<R> {
+    parallel_filter_map_io(items, state, |state, index, item| {
+        Some(work(state, index, item))
+    })
+}
+
 /// `work` done for every item, on up to [`MAX_THREADS`] threads, with the results in the order of
 /// `items`. Each thread keeps its own `state`, such as buffers it reuses.
 pub(crate) fn parallel<T: Sync, S, R: Send>(
