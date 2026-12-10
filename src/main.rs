@@ -197,7 +197,7 @@ fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             )?;
             if report.omitted_files > 0 {
                 eprintln!(
-                    "wherein: warning: {} files past the 5,000-file cap were not indexed",
+                    "wherein: warning: {} files past the indexing cap were not indexed",
                     report.omitted_files
                 );
             }
@@ -231,7 +231,7 @@ fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             }
             if selection.omitted_files() > 0 {
                 eprintln!(
-                    "wherein: warning: {} files past the 5,000-file cap were not indexed",
+                    "wherein: warning: {} files past the indexing cap were not indexed",
                     selection.omitted_files()
                 );
             }

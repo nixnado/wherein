@@ -31,45 +31,65 @@ use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
 pub(crate) const MAX_FILE_BYTES: u64 = 256 * 1024;
 
 /// Shared total-bytes read budget across parallel workers so every file up to [`MAX_FILE_BYTES`]
-/// is read in full whenever the repository's readable text fits within the total cap (128 MiB),
-/// while guaranteeing every file at least `guaranteed` bytes if a repository exceeds the cap.
+/// is read in full whenever the repository's readable text fits within the total cap (256 MiB),
+/// while strictly bounding total bytes read across all files to `total_cap` even on adversarial
+/// repositories with up to 250,000 files.
+///
+/// For any repository whose readable text fits within `total_cap` (which covers typical repos up
+/// to ~50k files), the pool never exhausts and every readable file up to [`MAX_FILE_BYTES`] is
+/// read in full deterministically regardless of thread scheduling.
 pub(crate) struct ReadBudget {
     guaranteed: usize,
+    guaranteed_remaining: AtomicUsize,
     pool: AtomicUsize,
 }
 
 impl ReadBudget {
     pub fn new(file_count: usize, total_cap: usize, guaranteed: usize) -> Self {
-        let reserved = file_count.saturating_mul(guaranteed).min(total_cap);
+        let per_file_guaranteed = guaranteed.min(total_cap / file_count.max(1));
+        let reserved = file_count
+            .saturating_mul(per_file_guaranteed)
+            .min(total_cap);
         Self {
-            guaranteed,
+            guaranteed: per_file_guaranteed,
+            guaranteed_remaining: AtomicUsize::new(reserved),
             pool: AtomicUsize::new(total_cap.saturating_sub(reserved)),
         }
     }
 
-    /// Reserves up to `wanted` bytes (clamped to [`MAX_FILE_BYTES`]) for one file.
-    pub fn reserve(&self, wanted: usize) -> usize {
-        let wanted = wanted.min(MAX_FILE_BYTES as usize);
-        let extra = wanted.saturating_sub(self.guaranteed);
-        if extra == 0 {
-            return wanted;
+    fn take_from(counter: &AtomicUsize, want: usize) -> usize {
+        if want == 0 {
+            return 0;
         }
-        let mut current = self.pool.load(Ordering::Relaxed);
+        let mut current = counter.load(Ordering::Relaxed);
         loop {
-            let grant = extra.min(current);
+            let grant = want.min(current);
             if grant == 0 {
-                return self.guaranteed;
+                return 0;
             }
-            match self.pool.compare_exchange_weak(
+            match counter.compare_exchange_weak(
                 current,
                 current - grant,
                 Ordering::Relaxed,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => return self.guaranteed + grant,
+                Ok(_) => return grant,
                 Err(actual) => current = actual,
             }
         }
+    }
+
+    /// Reserves up to `wanted` bytes (clamped to [`MAX_FILE_BYTES`]) for one file.
+    /// Every granted byte is deducted from `guaranteed_remaining` or `pool` (whose initial sum
+    /// equals `total_cap`), so total bytes granted across any combination of tracked and untracked
+    /// files can never exceed `total_cap`.
+    pub fn reserve(&self, wanted: usize) -> usize {
+        let wanted = wanted.min(MAX_FILE_BYTES as usize);
+        let base_want = wanted.min(self.guaranteed);
+        let base_got = Self::take_from(&self.guaranteed_remaining, base_want);
+        let pool_want = wanted.saturating_sub(base_got);
+        let pool_got = Self::take_from(&self.pool, pool_want);
+        base_got + pool_got
     }
 }
 /// `CreateFileW` flag that opens a link or junction itself rather than what it points to.
@@ -84,6 +104,12 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
 /// Threads that read and index files at the same time, at most.
 const MAX_THREADS: usize = 16;
+/// Maximum concurrent filesystem I/O threads on macOS APFS to avoid kernel `open()` lock
+/// contention on 14–16-core Apple Silicon machines while still using all 8 cores on 8-core Macs.
+#[cfg(target_os = "macos")]
+const MAX_IO_THREADS: usize = 8;
+#[cfg(not(target_os = "macos"))]
+const MAX_IO_THREADS: usize = MAX_THREADS;
 /// Files one thread takes at a time, at most.
 const BATCH: usize = 64;
 
@@ -781,9 +807,27 @@ pub(crate) fn parallel_filter_map_indexed<T: Sync, S, R: Send>(
     state: impl Fn() -> S + Sync,
     work: impl Fn(&mut S, usize, &T) -> Option<R> + Sync,
 ) -> Vec<R> {
+    parallel_filter_map_with_threads(items, MAX_THREADS, state, work)
+}
+
+/// Like [`parallel_filter_map_indexed`], capped at [`MAX_IO_THREADS`] for filesystem-heavy passes.
+pub(crate) fn parallel_filter_map_io<T: Sync, S, R: Send>(
+    items: &[T],
+    state: impl Fn() -> S + Sync,
+    work: impl Fn(&mut S, usize, &T) -> Option<R> + Sync,
+) -> Vec<R> {
+    parallel_filter_map_with_threads(items, MAX_IO_THREADS, state, work)
+}
+
+fn parallel_filter_map_with_threads<T: Sync, S, R: Send>(
+    items: &[T],
+    max_threads: usize,
+    state: impl Fn() -> S + Sync,
+    work: impl Fn(&mut S, usize, &T) -> Option<R> + Sync,
+) -> Vec<R> {
     let threads = thread::available_parallelism()
         .map_or(1, NonZeroUsize::get)
-        .min(MAX_THREADS)
+        .min(max_threads)
         .min(items.len().div_ceil(4));
     if threads <= 1 {
         let mut state = state();
@@ -917,5 +961,40 @@ mod tests {
         // Deleting a file makes stat_regular return None.
         fs::remove_file(root.join("a/one.rs")).expect("remove");
         assert!(root_dir.cursor().stat_regular("a/one.rs").is_none());
+    }
+
+    #[test]
+    fn read_budget_strictly_bounds_total_bytes_even_at_250k_files() {
+        let total_cap = 256 * 1024 * 1024;
+        let files = 250_000;
+        let budget = ReadBudget::new(files, total_cap, 2048);
+        let mut granted: usize = 0;
+        for _ in 0..files {
+            granted += budget.reserve(MAX_FILE_BYTES as usize);
+        }
+        assert!(
+            granted <= total_cap,
+            "granted {granted} exceeded total_cap {total_cap}"
+        );
+        assert!(granted > 0);
+
+        // Even when created for 1 tracked file and reused across 249,999 untracked files, total
+        // bytes granted across tracked + untracked combined must still stay <= total_cap.
+        let mixed = ReadBudget::new(1, total_cap, 2048);
+        let mut mixed_granted: usize = 0;
+        for _ in 0..files {
+            mixed_granted += mixed.reserve(MAX_FILE_BYTES as usize);
+        }
+        assert!(
+            mixed_granted <= total_cap,
+            "mixed tracked+untracked granted {mixed_granted} exceeded total_cap {total_cap}"
+        );
+        assert_eq!(mixed_granted, total_cap);
+
+        // On normal repos whose readable bytes fit inside total_cap, every file gets full size.
+        let small = ReadBudget::new(5_000, total_cap, 2048);
+        for _ in 0..5_000 {
+            assert_eq!(small.reserve(4096), 4096);
+        }
     }
 }

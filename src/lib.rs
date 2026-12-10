@@ -143,13 +143,13 @@ pub struct Ranked {
 }
 
 /// The ranked files of a project together with how many eligible files were omitted past the
-/// 5,000-file indexing cap.
+/// 250,000-file indexing cap.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct RankReport {
     /// All indexed files ordered best first.
     pub files: Vec<Ranked>,
-    /// How many eligible project files were skipped because the repository exceeded the 5,000-file
+    /// How many eligible project files were skipped because the repository exceeded the 250,000-file
     /// indexing cap. Zero when every eligible file was indexed.
     #[cfg_attr(feature = "serde", serde(skip_serializing_if = "is_zero"))]
     pub omitted_files: usize,
@@ -199,7 +199,7 @@ impl Selection {
         &self.seeds
     }
 
-    /// How many eligible project files were skipped because the repository exceeded the 5,000-file
+    /// How many eligible project files were skipped because the repository exceeded the 250,000-file
     /// indexing cap. Zero when every eligible file was indexed.
     pub fn omitted_files(&self) -> usize {
         self.omitted_files
@@ -316,7 +316,7 @@ pub fn rank_with_config(
 }
 
 /// Like [`rank_with_config`], returning a [`RankReport`] that also includes how many eligible
-/// project files were omitted past the 5,000-file indexing cap.
+/// project files were omitted past the 250,000-file indexing cap.
 pub fn rank_report_with_config(
     root: &Path,
     files: Files,

@@ -7,8 +7,8 @@ use std::{
     collections::{BTreeMap, VecDeque},
 };
 
-/// The most files a project's map knows of.
-pub(crate) const MAX_LISTED: usize = 5_000;
+/// The most files a project's map knows of (hard DoS ceiling).
+pub(crate) const MAX_LISTED: usize = 250_000;
 
 #[inline]
 fn ascii_lower(path: &str) -> Cow<'_, str> {
@@ -225,7 +225,7 @@ fn is_credential_name(name: &str) -> bool {
 /// (`target`, `dist`, `coverage`, `venv`) are only excluded wholesale for untracked files or when
 /// followed by unmistakable build-output subpaths (such as `target/debug/` or `coverage/lcov.info`).
 #[inline]
-fn is_generated_dir_exact(part: &str) -> bool {
+pub(crate) fn is_generated_dir_exact(part: &str) -> bool {
     matches!(
         part,
         "node_modules"
@@ -257,7 +257,7 @@ fn is_generated_dir_exact(part: &str) -> bool {
 /// while kept when committed as tracked source (e.g. rustfmt `tests/target/`, CPython `Lib/venv/`,
 /// coverage.py `coverage/`).
 #[inline]
-fn is_untracked_build_dir(part: &str) -> bool {
+pub(crate) fn is_untracked_build_dir(part: &str) -> bool {
     matches!(part, "target" | "dist" | "coverage" | "venv")
 }
 
@@ -367,7 +367,7 @@ fn private_with_orig(orig: &str, lower: &str, untracked: bool) -> bool {
 /// (newlines, NUL, ANSI escapes), no angle brackets (`<`/`>`, which are invalid on Windows and can
 /// forge prompt file boundary fences), no Unicode Tag/Bidi smuggling characters, no `..`, `.` or
 /// empty part, and nothing inside a `.git` folder.
-fn plain(path: &str) -> bool {
+pub(crate) fn plain(path: &str) -> bool {
     !path.starts_with('/')
         && !path.chars().any(|ch| {
             ch.is_control() || matches!(ch, '<' | '>') || crate::context::is_invisible_or_bidi(ch)
@@ -448,7 +448,13 @@ fn dir_bucket(path: &str) -> &str {
 /// docs/fixtures, and round-robins across directory buckets within each tier so a large folder
 /// early in the alphabet (such as `docs/`) cannot starve later folders (such as `src/`).
 pub(crate) fn select_bounded(files: Vec<String>) -> (Vec<String>, usize) {
-    let omitted = files.len().saturating_sub(MAX_LISTED);
+    select_bounded_to(files, MAX_LISTED)
+}
+
+/// Keeps at most `limit` unique, sorted paths using the same priority tiering and folder
+/// round-robin balancing as [`select_bounded`].
+pub(crate) fn select_bounded_to(files: Vec<String>, limit: usize) -> (Vec<String>, usize) {
+    let omitted = files.len().saturating_sub(limit);
     if omitted == 0 {
         return (files, 0);
     }
@@ -462,7 +468,7 @@ pub(crate) fn select_bounded(files: Vec<String>) -> (Vec<String>, usize) {
             .push_back(index);
     }
     let mut kept = vec![false; files.len()];
-    let mut remaining = MAX_LISTED;
+    let mut remaining = limit;
     for tier in &mut tiers {
         if remaining == 0 {
             break;
@@ -495,7 +501,7 @@ pub(crate) fn select_bounded(files: Vec<String>) -> (Vec<String>, usize) {
 
 /// The files of a project that may be looked at, out of `paths`: plain relative paths that are
 /// not [`credential_like`], lock files or dependency folders, sorted, once each, and at most
-/// 5,000 of them (prioritizing source code and balanced across folders when a repository exceeds
+/// 250,000 of them (prioritizing source code and balanced across folders when a repository exceeds
 /// the cap).
 pub fn project_files(paths: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut files: Vec<String> = paths
@@ -511,7 +517,7 @@ pub fn project_files(paths: impl IntoIterator<Item = String>) -> Vec<String> {
 
 /// Like [`project_files`], also excluding any paths matched by `config` before bounding to
 /// [`MAX_LISTED`], and returning `(kept_files, omitted_count)` where `omitted_count` is how many
-/// valid project files were dropped past the 5,000-file cap. When `untracked` is true, plain-word
+/// valid project files were dropped past the 250,000-file cap. When `untracked` is true, plain-word
 /// build directories (`target/`, `dist/`, `coverage/`, `venv/`) are also excluded so unignored
 /// build artifacts are skipped without hiding tracked source packages. Built-in credential and
 /// noise filters always run first and cannot be bypassed.
@@ -711,14 +717,18 @@ mod tests {
 
     #[test]
     fn cap_prioritizes_source_over_docs_and_balances_folders() {
+        const TEST_CAP: usize = 5_000;
         let mut paths: Vec<String> = (0..5_200).map(|i| format!("docs/page_{i:04}.md")).collect();
         paths.push("src/refund.rs".to_owned());
         paths.push("zzz/billing.rs".to_owned());
-        let (kept, omitted) = select_bounded({
-            paths.sort_unstable();
-            paths
-        });
-        assert_eq!(kept.len(), MAX_LISTED);
+        let (kept, omitted) = select_bounded_to(
+            {
+                paths.sort_unstable();
+                paths
+            },
+            TEST_CAP,
+        );
+        assert_eq!(kept.len(), TEST_CAP);
         assert_eq!(omitted, 202);
         assert!(kept.iter().any(|p| p == "src/refund.rs"));
         assert!(kept.iter().any(|p| p == "zzz/billing.rs"));
@@ -729,8 +739,8 @@ mod tests {
             .chain((0..3_000).map(|i| format!("packages/zcore/mod_{i:04}.rs")))
             .collect();
         mono.sort_unstable();
-        let (kept_mono, omitted_mono) = select_bounded(mono);
-        assert_eq!(kept_mono.len(), MAX_LISTED);
+        let (kept_mono, omitted_mono) = select_bounded_to(mono, TEST_CAP);
+        assert_eq!(kept_mono.len(), TEST_CAP);
         assert_eq!(omitted_mono, 1_000);
         let apps_count = kept_mono
             .iter()
@@ -742,5 +752,6 @@ mod tests {
             .count();
         assert_eq!(apps_count, 2_500);
         assert_eq!(pkg_count, 2_500);
+        assert_eq!(MAX_LISTED, 250_000);
     }
 }

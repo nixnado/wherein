@@ -191,8 +191,12 @@ impl Listing {
         let Some(info) = tracked_inner(root, is_canonical) else {
             return Ok(None);
         };
+        // On small/medium repos, a fast native tree probe avoids spawning `git ls-files --others`
+        // when the working tree has no untracked files. Above 8,000 tracked files, spawn `git`
+        // immediately so its directory walk overlaps with multi-threaded file indexing.
         if info.at_repo_top
             && !info.files.is_empty()
+            && info.files.len() <= 8_000
             && untracked_is_empty(&info.root, &info.common_dir, &info.files)
         {
             return Ok(Some(Self {
@@ -327,7 +331,7 @@ fn tracked_inner(root: &Path, is_canonical: bool) -> Option<TrackedInfo> {
     let hint = usize::try_from(count_hint(&bytes))
         .unwrap_or(0)
         .min(max_possible)
-        .min(MAX_LISTED * 4);
+        .min(MAX_LISTED);
     let mut files = Vec::with_capacity(hint);
     each_entry(&bytes, |path| {
         if let Some(path) = path.strip_prefix(under.as_bytes())

@@ -311,7 +311,7 @@ fn cli_reads_multiline_prompt_from_stdin_and_bounds_large_input() {
 
 #[cfg(feature = "cli")]
 #[test]
-fn cli_list_warns_on_5000_file_cap_and_omits_zero_score_files() {
+fn cli_list_indexes_past_5000_files_and_omits_zero_score_files() {
     use std::process::Command;
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -344,8 +344,8 @@ fn cli_list_warns_on_5000_file_cap_and_omits_zero_score_files() {
     let stdout = String::from_utf8(out.stdout).expect("utf8");
     let stderr = String::from_utf8(out.stderr).expect("utf8");
     assert!(
-        stderr.contains("6 files past the 5,000-file cap were not indexed"),
-        "expected cap warning on stderr, got: {stderr:?}"
+        stderr.is_empty(),
+        "expected zero cap warnings for 5,006 files under 250,000 cap, got: {stderr:?}"
     );
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines.len(), 1, "expected only matching files: {stdout}");
