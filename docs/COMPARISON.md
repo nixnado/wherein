@@ -21,7 +21,7 @@ Token counts are rough estimates (`bytes / 4`). Binary and repository sizes use 
 
 | Tool | Version | Runtime / footprint | Primary job |
 |---|---|---|---|
-| `wherein` | `0.1.0` | Native Rust binary (`2.39 MiB` macOS), `#![forbid(unsafe_code)]` | Question-driven file ranking, safe budgeted context, and agent starting points |
+| `wherein` | `0.2.0` | Native Rust binary (`2.39 MiB` macOS), `#![forbid(unsafe_code)]` | Question-driven file ranking, safe budgeted context, and agent starting points |
 | `probe` (`@probelabs/probe`) | `0.6.0` | Native Rust binary (`55.0 MiB` / `57.7 MB`, bundles tree-sitter grammars) | BM25 + tree-sitter AST code search and block extraction for AI agents |
 | `ripgrep` (`rg`) | `15.1.0` / `14.1.1` | Native Rust binary | Fast regex and literal text search |
 | `repomix` | `1.19.0` | Node.js CLI (`repomix` + `secretlint` + tree-sitter) | Pack a whole repository into one AI-ready file, with optional AST compression |
