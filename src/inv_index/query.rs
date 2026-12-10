@@ -231,8 +231,11 @@ impl InvertedIndex {
         }
 
         // --- 4. Content inverted index lookup (exact BM25 term hashes) ---
-        for term_idx in 0..terms_len {
-            let hash = query.term_hashes[term_idx];
+        for (term_idx, (&hash, df_slot)) in query.term_hashes[..terms_len]
+            .iter()
+            .zip(df[..terms_len].iter_mut())
+            .enumerate()
+        {
             let Some(key_idx) = base.lookup_content_hash(hash) else {
                 continue;
             };
@@ -270,7 +273,7 @@ impl InvertedIndex {
                 if live_mask.as_ref().is_some_and(|m| !m[doc_id as usize]) {
                     continue;
                 }
-                df[term_idx] += 1;
+                *df_slot += 1;
                 let cand = scratch.candidate_mut(epoch, doc_id);
                 cand.freqs[term_idx] = tf;
             }
@@ -379,13 +382,12 @@ impl InvertedIndex {
             if doc_len_raw != u32::MAX {
                 let length = f64::from(doc_len_raw);
                 let mut content = 0.0;
-                for t in 0..terms_len {
-                    let freq = cand.freqs[t];
+                for (&freq, &term_idf) in cand.freqs[..terms_len].iter().zip(&idf[..terms_len]) {
                     if freq == 0 {
                         continue;
                     }
                     let frequency = f64::from(freq);
-                    let part = idf[t] * frequency * (K1 + 1.0)
+                    let part = term_idf * frequency * (K1 + 1.0)
                         / (frequency + K1 * (1.0 - B + B * length / average));
                     content += part;
                 }
@@ -1444,13 +1446,16 @@ fn reconstruct_base_reason<'a>(
         let length = f64::from(doc_len_raw);
         let mut content = 0.0;
         let mut strongest: Option<(f64, usize)> = None;
-        for t in 0..query.terms.len() {
-            let freq = cand.freqs[t];
+        for (t, (&freq, &term_idf)) in cand.freqs[..query.terms.len()]
+            .iter()
+            .zip(&idf[..query.terms.len()])
+            .enumerate()
+        {
             if freq == 0 {
                 continue;
             }
             let frequency = f64::from(freq);
-            let part = idf[t] * frequency * (K1 + 1.0)
+            let part = term_idf * frequency * (K1 + 1.0)
                 / (frequency + K1 * (1.0 - B + B * length / average));
             content += part;
             if strongest.is_none_or(|(known, _)| part > known) {
