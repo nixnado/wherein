@@ -29,6 +29,7 @@ cargo install --git ssh://git@github.com/nixnado/wherein.git
 
 ```text
 wherein [options] [<question>... | -]
+wherein serve --stdio [-C|--root <dir>] [--config <file>]
 ```
 
 Run it inside any Git repository (or pass `-C <dir>` to point at one). You do not need to quote the question unless it contains shell metacharacters or starts with a hyphen (use `--` to stop option parsing).
@@ -161,6 +162,41 @@ def gather_context(repo_dir: str, question: str) -> dict:
     return json.loads(proc.stdout)
 ```
 
+#### 5. Foreground persistent sessions (`serve --stdio`)
+
+For non-Rust coding-agent harnesses that issue repeated queries over a session, spawn `wherein serve --stdio` as a foreground child process and send newline-delimited JSON (NDJSON) requests over `stdin`/`stdout`:
+
+```bash
+wherein serve --stdio --root /path/to/repo --config ~/.config/wherein/work.toml
+```
+
+- **Foreground only, zero disk writes:** The process lives only as long as its `stdin` pipe is open, writes no cache files or sockets to disk, and spawns no background daemon.
+- **Session pinning (`-C` / `--root <dir>`):** Optional startup flag that pins the session to one canonical repository root. When set, requests may omit `"root"` (defaulting to the pinned root) and requests naming any other directory are rejected.
+- **Config loading (`--config <file>`):** Loaded once at startup; per-request `config_path` fields are rejected.
+- **Freshness and watchers:** Keeps a compact, RAM-bounded in-memory inverted index (up to 8 repositories in LRU order, bounded by `WHEREIN_MAX_RAM_MIB`, default `512` MiB). On macOS (`kqueue`) and Linux (`inotify` via confined `openat` + `/proc/self/fd`), inline watchers drain synchronously before each query to catch edits, creates, deletes, renames, and symlink swaps; Windows, linked worktrees/external `.git` files, and repos above `WHEREIN_KQUEUE_BUDGET` (default `64000` macOS vnodes) fall back cleanly to parallel stat-validated reconciliation. Repos exceeding `WHEREIN_MAX_RAM_MIB` fall back to stateless cold scanning.
+- **Input bounds:** Request lines are capped at `256 KiB` (oversized lines drain up to `64 MiB` looking for `\n`, closing the session cleanly on an unterminated stream). `focus` is capped at `1,024` entries of `4 KiB` each.
+
+Request format (one JSON object per line):
+
+```json
+{"root": "/path/to/repo", "question": "where are refunds rounded", "mode": "agent", "json": false, "focus": ["src/billing"]}
+```
+
+- `root` (optional when `--root` was passed at startup): repository directory.
+- `question`: query string (required, non-empty).
+- `mode`: `"agent"` (default), `"ask"`, or `"list"`.
+- `limit`: positive integer for `"list"` mode (default `10`).
+- `json`: boolean (`false` by default).
+- `focus`: optional array of project-relative paths.
+
+Response format (one JSON object per line):
+
+```json
+{"ok": true, "stdout": "...", "summary": "wherein: 42 files, 3.1 KiB of text", "omitted_files": 0}
+```
+
+Set `WHEREIN_TRACE=1` to include a `"trace"` diagnostic line (cache hit/miss, watcher tier, file count, retained index RAM, elapsed time).
+
 ### Configuration file (`--config`)
 
 By default, `wherein` uses zero config files and runs with its built-in filters and 34 redaction rules. All published performance numbers are measured under this default configuration.
@@ -239,7 +275,7 @@ In this example, `"credential: key"` in a doc comment and the public AWS example
 
 ### Freshness and disk usage
 
-The CLI writes nothing to disk and keeps no index between runs. Every invocation reads the current saved files from disk (including uncommitted edits and unignored untracked files), so results are always up to date.
+Both stateless CLI invocations and foreground `serve --stdio` sessions write nothing to disk. Cold CLI runs read the current saved files on every call; `serve --stdio` and `Workspace` validate live filesystem state (via inline OS watchers or `stat`) before answering each turn.
 
 ---
 

@@ -19,8 +19,8 @@ all = "warn"
 
 [features]
 default = ["cli"]
-# The `wherein` command and its JSON output.
-cli = ["serde", "dep:serde_json"]
+# The `wherein` command, its JSON output, and foreground `serve --stdio` session mode.
+cli = ["serde", "dep:serde_json", "dep:nix"]
 serde = ["dep:serde"]
 
 [dependencies]
@@ -32,7 +32,10 @@ serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nix = { version = "0.32", default-features = false, features = ["event"], optional = true }
 
 [dev-dependencies]
 tempfile = "3"

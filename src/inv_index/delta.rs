@@ -22,6 +22,174 @@ use super::{
 };
 
 impl InvertedIndex {
+    /// Collects all currently indexed paths (both live base docs and delta entries) matching
+    /// `prefix` in `O(log N + matches)` using binary search over sorted base paths.
+    #[cfg(all(feature = "cli", unix))]
+    pub(crate) fn paths_under_prefix(&self, prefix: &str, out: &mut Vec<String>) {
+        if prefix.is_empty() {
+            for i in 0..self.base.doc_count {
+                if !self.dead_base.contains(&(i as u32)) {
+                    out.push(self.base.path(i as u32).to_owned());
+                }
+            }
+        } else {
+            let mut lo = 0usize;
+            let mut hi = self.base.doc_count;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if self.base.path(mid as u32) < prefix {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            for i in lo..self.base.doc_count {
+                let p = self.base.path(i as u32);
+                if !p.starts_with(prefix) {
+                    break;
+                }
+                if !self.dead_base.contains(&(i as u32)) {
+                    out.push(p.to_owned());
+                }
+            }
+        }
+        for path in self.delta.keys() {
+            if prefix.is_empty() || path.starts_with(prefix) {
+                out.push(path.clone());
+            }
+        }
+    }
+
+    /// Updates specific dirty/added/deleted paths incrementally via a fresh confined `DirCursor`,
+    /// aborting early and returning `false` if newly scanned bytes would exceed the build budget
+    /// derived from `max_bytes`.
+    #[cfg(all(feature = "cli", unix))]
+    pub(crate) fn apply_dirty_paths_bounded(
+        &mut self,
+        root: &Path,
+        dirty_paths: &[String],
+        removed_paths: &[String],
+        max_bytes: Option<usize>,
+    ) -> bool {
+        let scan_limit = max_bytes.map(|cap| (cap / 2).max(1));
+        for path in removed_paths {
+            if let Some(base_id) = self.base.find_doc(path)
+                && self.dead_base.insert(base_id)
+                && self.base.def_hash(base_id) != 0
+            {
+                self.defs_changed = true;
+            }
+            if let Some(old_delta) = self.delta.remove(path)
+                && let ScannedKind::Text { defines, .. } = &old_delta.kind
+                && !defines.is_empty()
+            {
+                self.defs_changed = true;
+            }
+        }
+        if dirty_paths.is_empty() {
+            return true;
+        }
+        let Some(root_dir) = RootDir::open(root) else {
+            return true;
+        };
+        let mut cursor = root_dir.cursor();
+        let budget = read_budget(dirty_paths.len());
+        let mut bytes = Vec::new();
+        let mut scratch = CacheScratch::default();
+        let mut scanned_bytes = 0usize;
+
+        for path in dirty_paths {
+            // Skip credential/noise paths defensively.
+            if crate::files::credential_like(path) {
+                continue;
+            }
+            let Some(stamp) = cursor.stat_regular(path) else {
+                // File was removed or turned into a symlink/non-regular file.
+                if let Some(base_id) = self.base.find_doc(path)
+                    && self.dead_base.insert(base_id)
+                    && self.base.def_hash(base_id) != 0
+                {
+                    self.defs_changed = true;
+                }
+                if let Some(old_delta) = self.delta.remove(path)
+                    && let ScannedKind::Text { defines, .. } = &old_delta.kind
+                    && !defines.is_empty()
+                {
+                    self.defs_changed = true;
+                }
+                continue;
+            };
+            // Check if unchanged in delta or base.
+            if let Some(existing) = self.delta.get(path)
+                && existing.stamp.matches(&stamp)
+            {
+                continue;
+            }
+            let base_id = self.base.find_doc(path);
+            if let Some(bid) = base_id
+                && !self.dead_base.contains(&bid)
+                && self.base.stamp(bid).matches(&stamp)
+            {
+                continue;
+            }
+            if base_id.is_none()
+                && !self.delta.contains_key(path)
+                && self
+                    .base
+                    .find_binary(path)
+                    .is_some_and(|bs| bs.matches(&stamp))
+            {
+                continue;
+            }
+            let Some(scanned) =
+                ScannedFile::scan_from_cursor(&mut cursor, path, &budget, &mut bytes, &mut scratch)
+            else {
+                if let Some(bid) = base_id
+                    && self.dead_base.insert(bid)
+                    && self.base.def_hash(bid) != 0
+                {
+                    self.defs_changed = true;
+                }
+                if let Some(old_delta) = self.delta.remove(path)
+                    && let ScannedKind::Text { defines, .. } = &old_delta.kind
+                    && !defines.is_empty()
+                {
+                    self.defs_changed = true;
+                }
+                continue;
+            };
+            if let Some(limit) = scan_limit {
+                scanned_bytes = scanned_bytes.saturating_add(scanned_file_est_bytes(&scanned));
+                if scanned_bytes > limit {
+                    return false;
+                }
+            }
+            if let Some(bid) = base_id {
+                self.dead_base.insert(bid);
+            }
+            // Exact check: only mark `defs_changed` when the file's defined symbol set genuinely
+            // changed compared to its base segment (pure body-only edits stay 0 ms exact!).
+            let new_def_hash = match &scanned.kind {
+                ScannedKind::Text { defines, .. } => def_set_hash(defines),
+                _ => 0,
+            };
+            let prev_def_hash = base_id.map_or(0, |bid| self.base.def_hash(bid));
+            if new_def_hash != prev_def_hash {
+                self.defs_changed = true;
+            }
+            self.delta.insert(
+                path.clone(),
+                DeltaEntry {
+                    path: scanned.path,
+                    stamp: scanned.stamp,
+                    replaces_base: base_id,
+                    kind: scanned.kind,
+                },
+            );
+        }
+        true
+    }
+
     /// Reconciles the entire index against a full sorted listing `paths` using parallel `statat`
     /// through `DirCursor`, re-reading ONLY changed or newly added files.
     #[cfg(test)]

@@ -106,6 +106,12 @@ Options:
   the count so queries like `--list 404 error handling` do not swallow HTTP status codes. Warns on
   `stderr` when a repository exceeds the 250,000-file cap.
 - `--json`: Emit structured JSON instead of text.
+- `serve --stdio [-C|--root <dir>] [--config <file>]`: Run a foreground persistent NDJSON session
+  over `stdin`/`stdout` (exits on EOF; zero disk writes, zero background daemon). Keeps a compact,
+  RAM-bounded in-memory inverted index (`WHEREIN_MAX_RAM_MIB`, default `512` MiB) with synchronous
+  inline `kqueue`/`inotify` watching on macOS/Linux and stat-validated fallback on Windows, linked
+  worktrees/external `.git`, or above the macOS vnode budget (`WHEREIN_KQUEUE_BUDGET`). Passing
+  `--root <dir>` pins the session to one canonical repository root.
 - `-h, --help`, `-V, --version`: Print usage or version.
 
 For an external agent harness (Python, TypeScript, Go, or shell) that wants structured starting
@@ -230,36 +236,38 @@ latency and ~13.5 to 25 MiB peak RSS because memory scales with the number of di
 names rather than raw file size (on `synth-2k-dense`, plural matching hits `retries` across 1,001
 files and exercises the full radix-indexed link graph at 15.3 MiB RSS).
 
-For repeated and follow-up queries in a single process using `wherein::Workspace`, unchanged files
-are checked with `stat` instead of re-opened, and per-file 256-bit bloom filters skip non-matching
-term and definition lookups. Measured via `bench_workspace` (best of 15 runs, bit-for-bit identical
-output for both repeated Q1 and a distinct follow-up Q2):
+For repeated and follow-up queries without paying cold-process scan cost on every turn, `wherein`
+supports two stateful in-memory session paths (both write nothing to disk and produce bit-for-bit
+identical output to the stateless cold CLI):
 
-- **macOS (Apple M1 Pro):** `synth-5k` drops from `48.3 ms` cold in-process to `14.2 ms` warm on
-  Q1 and `17.4 ms` on a distinct follow-up Q2 with `Files::Git` (`11.5 ms` with `Files::Listed`);
-  `synth-2k-dense` drops from `37.5 ms` cold to `16.6 ms` on Q1 and `17.8 ms` on Q2 with
-  `Files::Git` (`12.7 ms` with `Files::Listed`).
-- **Linux (aarch64 in Podman, `rustc 1.98.1`):** cold CLI finishes `synth-5k` in `28.5 ms` ASK
-  (`28.2 ms` `--agent`) and `synth-2k-dense` in `35.8 ms` ASK (`37.2 ms` `--agent`), and this
-  45-file repo in `2.6 ms` with `--agent` (`6.6 ms` in ASK mode). Warm `Workspace` queries drop to
-  `7.4 ms` (Q1) / `11.9 ms` (Q2, `9.8 ms` with `Files::Listed`) on `synth-5k`, and `15.0 ms`
-  (Q1) / `15.8 ms` (Q2, `14.3 ms` with `Files::Listed`) on `synth-2k-dense`.
-- **Windows (`windows-latest` GitHub Actions runner, best of 15 via `Windows benchmark` workflow):**
-  cold CLI finishes `synth-5k` in `107.1 ms` ASK (`106.5 ms` `--agent`, `9.5 MiB` peak RSS, vs
-  `102.0 ms` for `rg -i -c`), `synth-2k-dense` in `95.4 ms` ASK (`95.6 ms` `--agent`, `15.1 MiB`
-  peak RSS, vs `87.8 ms` for `rg -i -c`), this 45-file repo in `11.7 ms` `--agent` (`19.7 ms` ASK),
-  and `BurntSushi/ripgrep` v14.1.1 (203 files) in `19.9 ms` ASK (`19.1 ms` `--agent`, `6.2 MiB`
-  peak RSS; `git ls-files --others` alone took `38.5 ms`). Warm `Workspace` queries drop to
-  `19.9 ms` (Q1) / `26.5 ms` (Q2, `23.1 ms` with `Files::Listed`) on `synth-5k`, and `27.9 ms`
-  (Q1) / `32.5 ms` (Q2, `26.3 ms` with `Files::Listed`) on `synth-2k-dense` (`identical: true`).
+- **Foreground `wherein serve --stdio` (macOS Apple M4 Max, default config, best of 15 runs, inline
+  `kqueue` watcher):**
+  - `ripgrep` (228 files): `7.9 ms` cold (`6.8 MiB` RSS) -> `0.26 ms` warm (`1.3 MiB` index RAM)
+  - `synth-2k-dense` (2,000 dense files): `26.7 ms` cold (`10.4 MiB` RSS) -> `0.19 ms` warm (`27.5 MiB` index RAM)
+  - `synth-5k` (5,000 files): `47.1 ms` cold (`10.5 MiB` RSS) -> `0.14 ms` warm (`13.8 MiB` index RAM)
+  - `vercel/next.js` (35,526 files): `1,229 ms` cold (`66.6 MiB` RSS) -> `3.05 ms` warm (`36.8 MiB` index RAM)
+  - `synth-50k` (50,000 files): `1,636 ms` cold (`63.7 MiB` RSS) -> `0.23 ms` warm (`75.2 MiB` index RAM)
+- **In-process Rust `wherein::Workspace` (stat-validated on every call, no OS watchers, via
+  `bench_workspace`, best of 15 runs, `identical: true`):**
+  - **macOS (Apple M4 Max):** `ripgrep` `4.0 ms` cold -> `1.5 ms` warm (`Files::Listed`, `1.2 MiB`);
+    `synth-5k` `42.5 ms` cold -> `6.9 ms` Q1 / `7.6 ms` Q2 (`Files::Git`; `5.2 ms` `Files::Listed`, `12.8 MiB`);
+    `synth-2k-dense` `26.4 ms` cold -> `5.8 ms` Q1 / `6.6 ms` Q2 (`Files::Git`; `4.4 ms` `Files::Listed`, `27.1 MiB`).
+  - **Linux (aarch64 in Podman, baseline `rustc 1.98.1`):** cold CLI finishes `synth-5k` in `28.5 ms` ASK
+    (`28.2 ms` `--agent`) and `synth-2k-dense` in `35.8 ms` ASK (`37.2 ms` `--agent`), and this
+    repo (45-file baseline) in `2.6 ms` with `--agent` (`6.6 ms` in ASK mode).
+  - **Windows (`windows-latest` GitHub Actions runner, baseline best of 15 via `Windows benchmark` workflow):**
+    cold CLI finishes `synth-5k` in `107.1 ms` ASK (`106.5 ms` `--agent`, `9.5 MiB` peak RSS, vs
+    `102.0 ms` for `rg -i -c`), `synth-2k-dense` in `95.4 ms` ASK (`95.6 ms` `--agent`, `15.1 MiB`
+    peak RSS, vs `87.8 ms` for `rg -i -c`), and `BurntSushi/ripgrep` v14.1.1 (203 files) in `19.9 ms`
+    ASK (`19.1 ms` `--agent`, `6.2 MiB` peak RSS; `git ls-files --others` alone took `38.5 ms`).
 
 ## How it compares and where it fits
 
 | Approach | Examples | Strength | Where `wherein` differs |
 |---|---|---|---|
 | Repo packers | `repomix`, `gitingest`, `files-to-prompt` | Pack whole repos into one prompt | Ranks and budgets per question, never dumps unrelated code, redacts secrets, marks omitted line spans |
-| Tree-sitter repo maps / search | `probe`, Aider ports | AST-accurate symbol graphs and code blocks | Pure safe Rust (`#![forbid(unsafe_code)]`), ~2.0 MiB macOS / ~2.2 MiB Linux binary, zero C grammars or persistent index, built-in symlink/credential/redaction boundary |
-| Vector / semantic indexers | Embedding DBs, RAG tools | Match concepts without shared words | Zero disk index, no model downloads or background daemon, live freshness on uncommitted edits in tens of milliseconds |
+| Tree-sitter repo maps / search | `probe`, Aider ports | AST-accurate symbol graphs and code blocks | Pure safe Rust (`#![forbid(unsafe_code)]`), ~2.4 MiB macOS binary, zero C grammars or persistent disk index, built-in symlink/credential/redaction boundary |
+| Vector / semantic indexers | Embedding DBs, RAG tools | Match concepts without shared words | Zero disk index, no model downloads or background daemon, live freshness on uncommitted edits in tens of milliseconds (or sub-millisecond in `serve --stdio`) |
 | Raw text search | `ripgrep` | Fastest exact regex search (unbounded file count) | Combines path, definition, BM25, and symbol-link ranking into prompt-ready budgeted context with stated reasons |
 
 From an agentic implementation standpoint, `wherein` is designed as a fast, deterministic **first hop** rather than a replacement for reading files or running exact search:

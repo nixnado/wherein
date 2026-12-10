@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#![cfg(test)]
+
 use crate::{Budget, Config, Files};
 
 use super::{InvertedIndex, QueryScratch};

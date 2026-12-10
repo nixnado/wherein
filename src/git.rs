@@ -54,7 +54,7 @@ const LOCATION_SETTINGS: &[&str] = &[
 ///   and antivirus-scan overhead (~15 ms extra per invocation).
 ///
 /// When `PATH` resolves to one of those wrappers, the underlying `git` binary is run directly.
-fn program() -> PathBuf {
+pub(crate) fn program() -> PathBuf {
     #[cfg(target_os = "macos")]
     {
         let first = env::var_os("PATH").and_then(|paths| {

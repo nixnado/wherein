@@ -21,7 +21,7 @@ Token counts are rough estimates (`bytes / 4`). Binary and repository sizes use 
 
 | Tool | Version | Runtime / footprint | Primary job |
 |---|---|---|---|
-| `wherein` | `0.1.0` | Native Rust binary (`1.98 MiB` macOS, `2.19 MiB` Linux), `#![forbid(unsafe_code)]` | Question-driven file ranking, safe budgeted context, and agent starting points |
+| `wherein` | `0.1.0` | Native Rust binary (`2.39 MiB` macOS), `#![forbid(unsafe_code)]` | Question-driven file ranking, safe budgeted context, and agent starting points |
 | `probe` (`@probelabs/probe`) | `0.6.0` | Native Rust binary (`55.0 MiB` / `57.7 MB`, bundles tree-sitter grammars) | BM25 + tree-sitter AST code search and block extraction for AI agents |
 | `ripgrep` (`rg`) | `15.1.0` / `14.1.1` | Native Rust binary | Fast regex and literal text search |
 | `repomix` | `1.19.0` | Node.js CLI (`repomix` + `secretlint` + tree-sitter) | Pack a whole repository into one AI-ready file, with optional AST compression |
@@ -139,13 +139,15 @@ To test multi-line prompts, pasted source code, and stack traces beyond a one-li
 
 On the 2,000-file dense synthetic repo (`39.6 MiB` / `41.5 MB`, ~20.7 KB/file), plural stemming matches `retries` across 1,001 files and exercises the full radix-indexed link graph: `wherein` finished in `43.4 ms` ASK / `43.8 ms` `--agent` (`15.3 MiB` peak RSS) on macOS and `35.8 ms` ASK / `37.2 ms` `--agent` on Linux (Podman). Real-world repositories are less uniform than synthetic ones: expect ~70 to 190 ms and ~13.5 to 25 MiB peak RSS on large or markdown-heavy real repos up to 5,000 files.
 
-In multi-turn Rust library sessions (`wherein::Workspace`, reproducible via `examples/bench_workspace.rs`), warm follow-up queries on the 5,000-file repo drop to `14.2 ms` (repeated Q1) and `17.4 ms` (distinct Q2, `11.5 ms` with `Files::Listed`) on macOS, and `7.4 ms` (Q1) / `11.9 ms` (Q2, `9.8 ms` with `Files::Listed`) on Linux, with bit-for-bit identical output.
+In multi-turn sessions (with zero disk writes and bit-for-bit identical output to the cold CLI):
+- **In-process Rust `wherein::Workspace` (`examples/bench_workspace.rs`, stat-validated on every turn):** on Apple M4 Max, `synth-5k` drops from `42.5 ms` cold to `6.9 ms` (Q1) / `7.6 ms` (Q2, `5.2 ms` with `Files::Listed`, `12.8 MiB` index RAM); `synth-2k-dense` drops from `26.4 ms` cold to `5.8 ms` (Q1) / `6.6 ms` (Q2, `4.4 ms` with `Files::Listed`, `27.1 MiB` index RAM).
+- **Foreground `wherein serve --stdio` (inline `kqueue` watcher on Apple M4 Max, default config, best of 15):** warm queries finish in `0.14 ms` on `synth-5k` (`13.8 MiB` RAM), `0.19 ms` on `synth-2k-dense` (`27.5 MiB` RAM), `3.05 ms` on `vercel/next.js` (35,526 files, `36.8 MiB` RAM vs `1,229 ms` cold), and `0.23 ms` on `synth-50k` (50,000 files, `75.2 MiB` RAM vs `1,636 ms` cold).
 
 **Takeaway at 5,000 files:**
 - Whole-repo packers (`repomix`, `gitingest`, `files-to-prompt`) are not built to answer a question over a 5,000-file codebase without manual path filters; they emit 8.3M to 12.5M tokens.
 - `probe` shone in output precision on this benchmark: it located the exact 4-line AST function in `127 tokens` (`290 ms` on macOS, `768 ms` on Linux).
 - `ripgrep` was fastest when you already know the exact regex to search for, and has no file-count cap.
-- `wherein` ran in `28.5 ms` cold-process on Linux (`54.4 ms` on macOS) while returning a budgeted map, ranked starting points, and redacted excerpts.
+- `wherein` ran in `28.5 ms` cold-process on Linux (`47.1 ms` on Apple M4 Max / `54.4 ms` on Apple M1 Pro) while returning a budgeted map, ranked starting points, and redacted excerpts, and drops to sub-millisecond warm latency in `serve --stdio` sessions.
 
 ---
 
