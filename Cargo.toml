@@ -1,6 +1,6 @@
 [package]
 name = "wherein"
-version = "0.1.0"
+version = "0.2.0"
 description = "Finds the files of a project that a question is about, fast and without an index, and builds safe, budgeted context for a language model"
 edition = "2024"
 rust-version = "1.98"
