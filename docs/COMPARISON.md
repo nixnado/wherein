@@ -169,9 +169,23 @@ The default configuration was used with two warm-up processes followed by 15 tim
 
 On the 2,000-file dense synthetic repo (`39.6 MiB` / `41.5 MB`, ~20.7 KB/file), plural stemming matches `retries` across 1,001 files and exercises the full radix-indexed link graph: `wherein` finished in `43.4 ms` ASK / `43.8 ms` `--agent` (`15.3 MiB` peak RSS) on macOS and `71.45 ms` ASK / `59.49 ms` `--agent` on native Linux. Real-world repositories are less uniform than synthetic ones: expect ~70 to 190 ms and ~13.5 to 25 MiB peak RSS on large or markdown-heavy real repos up to 5,000 files.
 
-In multi-turn sessions (with zero disk writes and bit-for-bit identical output to the cold CLI):
+### Repeated queries on macOS
+
+These measurements use an Apple M4 Max, the default configuration and the best of 15 runs.
+The foreground stdio process uses an inline `kqueue` watcher. The Rust `Workspace` checks
+file metadata on each call. Both keep the index in memory. Index RAM and peak process RSS
+measure different things.
+
+| Stdio fixture | Cold | Warm | Cold peak RSS | Index RAM |
+|---|---:|---:|---:|---:|
+| ripgrep (228 files) | 7.9 ms | 0.26 ms | 6.8 MiB | 1.3 MiB |
+| synth-2k-dense | 26.7 ms | 0.19 ms | 10.4 MiB | 27.5 MiB |
+| synth-5k | 47.1 ms | 0.14 ms | 10.5 MiB | 13.8 MiB |
+| vercel/next.js (35,526 files) | 1,229 ms | 3.05 ms | 66.6 MiB | 36.8 MiB |
+| synth-50k | 1,636 ms | 0.23 ms | 63.7 MiB | 75.2 MiB |
+
 - **In-process Rust `wherein::Workspace` (`examples/bench_workspace.rs`, stat-validated on every turn):** on Apple M4 Max, `synth-5k` drops from `42.5 ms` cold to `6.9 ms` (Q1) / `7.6 ms` (Q2, `5.2 ms` with `Files::Listed`, `12.8 MiB` index RAM); `synth-2k-dense` drops from `26.4 ms` cold to `5.8 ms` (Q1) / `6.6 ms` (Q2, `4.4 ms` with `Files::Listed`, `27.1 MiB` index RAM).
-- **Foreground `wherein serve --stdio` (inline `kqueue` watcher on Apple M4 Max, default config, best of 15):** warm queries finish in `0.14 ms` on `synth-5k` (`13.8 MiB` RAM), `0.19 ms` on `synth-2k-dense` (`27.5 MiB` RAM), `3.05 ms` on `vercel/next.js` (35,526 files, `36.8 MiB` RAM vs `1,229 ms` cold), and `0.23 ms` on `synth-50k` (50,000 files, `75.2 MiB` RAM vs `1,636 ms` cold).
+- On ripgrep, `Workspace` with `Files::Listed` took 4.0 ms cold and 1.5 ms warm (1.2 MiB index RAM).
 
 **Takeaway at 5,000 files:**
 - Whole-repo packers (`repomix`, `gitingest`, `files-to-prompt`) are not built to answer a question over a 5,000-file codebase without manual path filters; they emit 8.3M to 12.5M tokens.
