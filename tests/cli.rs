@@ -352,3 +352,63 @@ fn cli_list_indexes_past_5000_files_and_omits_zero_score_files() {
     assert!(lines[0].contains("src/refund.rs"), "{stdout}");
     assert!(!stdout.contains("0.00"), "{stdout}");
 }
+
+#[test]
+fn git_fallback_keeps_tracked_source_and_excludes_untracked_build_output() {
+    let directory = project(&[
+        ("target/real source.rs", "pub fn billing() {}"),
+        ("dist/generated.rs", "pub fn billing() {}"),
+        ("src/new.rs", "pub fn billing() {}"),
+    ]);
+    let root = directory.path();
+    common::git(root, &["add", "-f", "target/real source.rs"]);
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_wherein"))
+        .current_dir(root)
+        .env("GIT_INDEX_FILE", root.join(".git/index"))
+        .args(["--agent", "--json", "billing"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        result["files"],
+        serde_json::json!(["src/new.rs", "target/real source.rs"])
+    );
+}
+
+#[test]
+fn remote_git_settings_preserve_exclusions_and_mixed_settings_still_use_git() {
+    let directory = project(&[
+        ("tracked.rs", "pub fn billing() {}"),
+        ("other.rs", "pub fn billing_other() {}"),
+        ("dist/generated.rs", "pub fn billing_generated() {}"),
+    ]);
+    let root = directory.path();
+    common::git(root, &["add", "tracked.rs"]);
+    let excludes = root.join(".git/test-excludes");
+    fs::write(&excludes, "other.rs\n").unwrap();
+
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_wherein"));
+    command
+        .current_dir(root)
+        .args(["--agent", "--json", "billing"])
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "http.followRedirects")
+        .env("GIT_CONFIG_VALUE_0", "false");
+    let files = |command: &mut std::process::Command| {
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        result["files"].clone()
+    };
+    assert_eq!(
+        files(&mut command),
+        serde_json::json!(["other.rs", "tracked.rs"])
+    );
+
+    command
+        .env("GIT_CONFIG_COUNT", "2")
+        .env("GIT_CONFIG_KEY_1", "core.excludesFile")
+        .env("GIT_CONFIG_VALUE_1", excludes);
+    assert_eq!(files(&mut command), serde_json::json!(["tracked.rs"]));
+}

@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Budget, Config, Error, Files, Shown,
     files::{project_files_with_config_counted, select_bounded},
-    git::{self, Listing},
+    git::Listing,
     index,
     inv_index::{InvertedIndex, QueryScratch},
 };
@@ -1018,82 +1018,59 @@ fn collect_tracked_build_entries(tracked: &[String]) -> (FxHashSet<String>, FxHa
 }
 
 fn list_repo_files(root: &Path, config: &Config) -> Result<RepoListing, Error> {
-    match Listing::start_canonical(root)? {
-        Some(mut listing) => {
-            let raw_tracked = std::mem::take(&mut listing.tracked);
+    let mut listing = Listing::start_canonical(root)?;
+    let raw_tracked = std::mem::take(&mut listing.tracked);
+    #[cfg(unix)]
+    let (tracked_build_paths, tracked_build_dirs) = collect_tracked_build_entries(&raw_tracked);
+    let (tracked, tracked_omitted) = project_files_with_config_counted(raw_tracked, config, false);
+    let (untracked, untracked_omitted) =
+        project_files_with_config_counted(listing.untracked()?, config, true);
+    if tracked.is_empty() {
+        let extensions = index::extensions(&untracked);
+        return Ok(RepoListing {
+            listed: untracked,
+            omitted_files: untracked_omitted,
+            extensions,
             #[cfg(unix)]
-            let (tracked_build_paths, tracked_build_dirs) =
-                collect_tracked_build_entries(&raw_tracked);
-            let (tracked, tracked_omitted) =
-                project_files_with_config_counted(raw_tracked, config, false);
-            let (untracked, untracked_omitted) =
-                project_files_with_config_counted(listing.untracked()?, config, true);
-            if tracked.is_empty() {
-                let extensions = index::extensions(&untracked);
-                return Ok(RepoListing {
-                    listed: untracked,
-                    omitted_files: untracked_omitted,
-                    extensions,
-                    #[cfg(unix)]
-                    tracked_empty: true,
-                    #[cfg(unix)]
-                    tracked_build_paths,
-                    #[cfg(unix)]
-                    tracked_build_dirs,
-                });
-            }
-            let extensions = index::extensions(&tracked);
-            if untracked.is_empty() {
-                return Ok(RepoListing {
-                    listed: tracked,
-                    omitted_files: tracked_omitted,
-                    extensions,
-                    #[cfg(unix)]
-                    tracked_empty: false,
-                    #[cfg(unix)]
-                    tracked_build_paths,
-                    #[cfg(unix)]
-                    tracked_build_dirs,
-                });
-            }
-            let mut every: Vec<String> = tracked.into_iter().chain(untracked).collect();
-            every.sort_unstable();
-            every.dedup();
-            let (selected, merged_omitted) = select_bounded(every);
-            let total_omitted = tracked_omitted
-                .saturating_add(untracked_omitted)
-                .saturating_add(merged_omitted);
-            Ok(RepoListing {
-                listed: selected,
-                omitted_files: total_omitted,
-                extensions,
-                #[cfg(unix)]
-                tracked_empty: false,
-                #[cfg(unix)]
-                tracked_build_paths,
-                #[cfg(unix)]
-                tracked_build_dirs,
-            })
-        }
-        None => {
-            let raw = git::every_file(root)?;
+            tracked_empty: true,
             #[cfg(unix)]
-            let (tracked_build_paths, tracked_build_dirs) = collect_tracked_build_entries(&raw);
-            let (listed, omitted_files) = project_files_with_config_counted(raw, config, false);
-            let extensions = index::extensions(&listed);
-            Ok(RepoListing {
-                listed,
-                omitted_files,
-                extensions,
-                #[cfg(unix)]
-                tracked_empty: true,
-                #[cfg(unix)]
-                tracked_build_paths,
-                #[cfg(unix)]
-                tracked_build_dirs,
-            })
-        }
+            tracked_build_paths,
+            #[cfg(unix)]
+            tracked_build_dirs,
+        });
     }
+    let extensions = index::extensions(&tracked);
+    if untracked.is_empty() {
+        return Ok(RepoListing {
+            listed: tracked,
+            omitted_files: tracked_omitted,
+            extensions,
+            #[cfg(unix)]
+            tracked_empty: false,
+            #[cfg(unix)]
+            tracked_build_paths,
+            #[cfg(unix)]
+            tracked_build_dirs,
+        });
+    }
+    let mut every: Vec<String> = tracked.into_iter().chain(untracked).collect();
+    every.sort_unstable();
+    every.dedup();
+    let (selected, merged_omitted) = select_bounded(every);
+    let total_omitted = tracked_omitted
+        .saturating_add(untracked_omitted)
+        .saturating_add(merged_omitted);
+    Ok(RepoListing {
+        listed: selected,
+        omitted_files: total_omitted,
+        extensions,
+        #[cfg(unix)]
+        tracked_empty: false,
+        #[cfg(unix)]
+        tracked_build_paths,
+        #[cfg(unix)]
+        tracked_build_dirs,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
