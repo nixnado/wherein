@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Single-pass raw-byte file scanning (`scan` / `scan_for_cache`), L1-resident generation-stamped
+//! Raw-byte file scanning (`scan` / `scan_for_cache`), L1-resident generation-stamped
 //! deduplication (`SeenTable`), and per-file path/definition hit matching (`hits`, `defines`).
 
 use std::sync::Arc;
@@ -386,14 +386,25 @@ pub(crate) fn defines(names: &[&[u8]], scratch: &mut Scratch) -> Arc<[u64]> {
     Arc::from(prints.as_slice())
 }
 
-const SWAR_HI: u64 = 0x8080_8080_8080_8080;
-
-/// True when all 8 bytes are ASCII `<= 0x40` (whitespace, control, punctuation, digits), so none
-/// can start an identifier (`A-Z`, `_`, `a-z` are all `>= 0x41`).
-#[inline(always)]
-fn all_non_ident_start_8(word: u64) -> bool {
-    (word & SWAR_HI) == 0 && ((word + 0x3f3f_3f3f_3f3f_3f3f) & SWAR_HI) == 0
+/// Skip the separator already found at the end of the previous identifier.
+#[inline]
+fn identifier_ranges(bytes: &[u8]) -> impl Iterator<Item = (usize, usize)> {
+    let mut start = 0;
+    std::iter::from_fn(move || {
+        while start < bytes.len() && IDENT_CLASS[usize::from(bytes[start])] < 2 {
+            start += 1;
+        }
+        if start >= bytes.len() {
+            return None;
+        }
+        let end = ident_end(bytes, start + 1);
+        let range = (start, end);
+        start = end + 1;
+        Some(range)
+    })
 }
+
+const SWAR_HI: u64 = 0x8080_8080_8080_8080;
 
 /// Bit `8 * i + 7` set exactly when byte `i` of `word` (read little-endian) is an identifier byte
 /// (`A-Z`, `a-z`, `0-9`, `_`), the bytes [`IDENT_CLASS`] marks. Each test works on all 8 bytes at
@@ -438,43 +449,24 @@ fn all_lowercase_ident(bytes: &[u8]) -> bool {
     bytes.iter().all(|&byte| byte >= b'a')
 }
 
-pub(crate) fn scan(bytes: &[u8], query: &Query, scratch: &mut Scratch) -> Scan {
+/// Keep first occurrences and identifier order file-wide, even when scanning one line at a time.
+#[inline(always)]
+fn scan_tokens(
+    bytes: &[u8],
+    ranges: impl Iterator<Item = (usize, usize)>,
+    query: &Query,
+    scratch: &mut Scratch,
+    freqs: &mut [u32],
+) -> u32 {
     let has_terms = !query.terms.is_empty();
     let has_len3 = query.len3_mask != 0;
-    let mut frequencies = Frequencies::zeros(query.terms.len());
-    let freqs = frequencies.as_mut_slice();
     let mut length = 0u32;
     let Scratch { seen, idents, .. } = scratch;
-    seen.clear();
-    idents.clear();
-    let len = bytes.len();
-    let mut at = 0;
-    while at < len {
-        if IDENT_CLASS[usize::from(bytes[at])] < 2 {
-            at += 1;
-            if at < len && IDENT_CLASS[usize::from(bytes[at])] < 2 {
-                at += 1;
-                while at + 8 <= len {
-                    let word = u64::from_ne_bytes(bytes[at..at + 8].try_into().unwrap());
-                    if !all_non_ident_start_8(word) {
-                        break;
-                    }
-                    at += 8;
-                }
-                while at < len && IDENT_CLASS[usize::from(bytes[at])] < 2 {
-                    at += 1;
-                }
-            }
-            if at == len {
-                break;
-            }
-        }
-        let start = at;
-        at = ident_end(bytes, at + 1);
+    for (start, end) in ranges {
         length += 1;
-        let tok_len = at - start;
-        if tok_len >= 4 {
-            let tok = &bytes[start..at];
+        let len = end - start;
+        if len >= 4 {
+            let tok = &bytes[start..end];
             let print = fingerprint(tok);
             match seen.probe_or_insert(print) {
                 SeenState::New(slot_index) => {
@@ -506,15 +498,101 @@ pub(crate) fn scan(bytes: &[u8], query: &Query, scratch: &mut Scratch) -> Scan {
                 }
                 SeenState::Seen(false) => {}
             }
-        } else if tok_len == 3 && has_len3 {
-            query.count_three(&bytes[start..at], freqs);
+        } else if len == 3 && has_len3 {
+            query.count_three(&bytes[start..end], freqs);
         }
     }
-    let identifiers = Arc::from(idents.as_slice());
+    length
+}
+
+const LINE_SLOTS: usize = 32;
+
+/// Mix length with a byte past typical indentation. Collisions just evict
+/// the previous entry because hits always require full byte equality.
+fn line_slot(line: &[u8]) -> usize {
+    (line.len() ^ usize::from(line.get(4).copied().unwrap_or(0))) % LINE_SLOTS
+}
+
+/// Only pay for line-by-line scanning on files with substantial repetition.
+/// Sample at most 1 KiB, even if the file has no line breaks.
+#[inline(never)]
+fn has_repeated_lines(bytes: &[u8]) -> bool {
+    if bytes.len() < 4096 {
+        return false;
+    }
+    let sample = &bytes[bytes.len() - 1024..];
+    let mut previous = [&[][..]; LINE_SLOTS];
+    let mut repeated = 0;
+    let mut start = 0;
+    for end in memchr::memchr_iter(b'\n', sample) {
+        let line = &sample[start..end];
+        start = end + 1;
+        if line.len() >= 16 {
+            let slot = &mut previous[line_slot(line)];
+            if *slot == line {
+                repeated += line.len();
+                if repeated >= 192 {
+                    return true;
+                }
+            }
+            *slot = line;
+        }
+    }
+    false
+}
+
+/// Identical lines contribute the same token count and frequencies. The
+/// first occurrence already registered all its identifiers in the file.
+#[inline(never)]
+fn scan_lines(bytes: &[u8], query: &Query, scratch: &mut Scratch, freqs: &mut [u32]) -> u32 {
+    let mut previous = [(&[][..], 0, Frequencies::zeros(freqs.len())); LINE_SLOTS];
+    let mut length = 0;
+    let mut start = 0;
+    for end in memchr::memchr_iter(b'\n', bytes).chain([bytes.len()]) {
+        let line = &bytes[start..end];
+        start = end + 1;
+        if line.is_empty() {
+            continue;
+        }
+        let (saved, tokens, hits) = &mut previous[line_slot(line)];
+        if *saved != line {
+            *saved = line;
+            hits.as_mut_slice().fill(0);
+            *tokens = scan_tokens(
+                line,
+                super::stem::token_ranges(line),
+                query,
+                scratch,
+                hits.as_mut_slice(),
+            );
+        }
+        length += *tokens;
+        for (total, count) in freqs.iter_mut().zip(hits.as_slice()) {
+            *total = total.saturating_add(*count);
+        }
+    }
+    length
+}
+
+pub(crate) fn scan(bytes: &[u8], query: &Query, scratch: &mut Scratch) -> Scan {
+    let mut frequencies = Frequencies::zeros(query.terms.len());
+    scratch.seen.clear();
+    scratch.idents.clear();
+    let length = if has_repeated_lines(bytes) {
+        scan_lines(bytes, query, scratch, frequencies.as_mut_slice())
+    } else {
+        scan_tokens(
+            bytes,
+            identifier_ranges(bytes),
+            query,
+            scratch,
+            frequencies.as_mut_slice(),
+        )
+    };
     Scan {
         frequencies,
         length,
-        identifiers,
+        identifiers: Arc::from(scratch.idents.as_slice()),
     }
 }
 
@@ -543,30 +621,7 @@ pub(crate) fn scan_for_cache(bytes: &[u8], scratch: &mut CacheScratch) -> Cached
     idents.clear();
     seen_tokens.clear();
     term_map.clear();
-    let len = bytes.len();
-    let mut at = 0;
-    while at < len {
-        if IDENT_CLASS[usize::from(bytes[at])] < 2 {
-            at += 1;
-            if at < len && IDENT_CLASS[usize::from(bytes[at])] < 2 {
-                at += 1;
-                while at + 8 <= len {
-                    let word = u64::from_ne_bytes(bytes[at..at + 8].try_into().unwrap());
-                    if !all_non_ident_start_8(word) {
-                        break;
-                    }
-                    at += 8;
-                }
-                while at < len && IDENT_CLASS[usize::from(bytes[at])] < 2 {
-                    at += 1;
-                }
-            }
-            if at == len {
-                break;
-            }
-        }
-        let start = at;
-        at = ident_end(bytes, at + 1);
+    for (start, at) in identifier_ranges(bytes) {
         length += 1;
         let tok_len = at - start;
         if tok_len >= 4 {
@@ -634,7 +689,125 @@ pub(crate) fn scan_for_cache(bytes: &[u8], scratch: &mut CacheScratch) -> Cached
 
 #[cfg(test)]
 mod tests {
-    use super::{IDENT_CLASS, SWAR_HI, ident_end, ident_mask_8};
+    use super::{IDENT_CLASS, SWAR_HI, ident_end, ident_mask_8, identifier_ranges};
+
+    #[test]
+    fn repeated_lines_preserve_counts_and_first_occurrence_order() {
+        use super::{
+            CacheScratch, Frequencies, Query, Scratch, has_repeated_lines, scan, scan_for_cache,
+            scan_tokens,
+        };
+
+        // Equal length and same indentation force these different lines into
+        // the same slot. Include repeats with hits, misses and invalid UTF-8.
+        let mut bytes =
+            b"    refund_total(tax);\n    refund_total(tax);\n    retry_status(tax);\n".repeat(80);
+        bytes.extend_from_slice(&b"123refund_total\xffretryBackoff tax\r\n".repeat(80));
+        bytes.extend_from_slice(b"\n_\nrefund_total"); // No final newline.
+        assert!(has_repeated_lines(&bytes));
+        let mut scratch = Scratch::default();
+        let cached = scan_for_cache(&bytes, &mut CacheScratch::default());
+        for prompt in ["refund retry tax", "absent", "", "status backoff"] {
+            let query = Query::new(prompt, &Default::default());
+            let mut reference = Scratch::default();
+            let mut hits = Frequencies::zeros(query.terms.len());
+            let length = scan_tokens(
+                &bytes,
+                identifier_ranges(&bytes),
+                &query,
+                &mut reference,
+                hits.as_mut_slice(),
+            );
+            for actual in [scan(&bytes, &query, &mut scratch), cached.to_scan(&query)] {
+                assert_eq!(actual.length, length);
+                assert_eq!(actual.frequencies.as_slice(), hits.as_slice());
+                assert_eq!(&*actual.identifiers, reference.idents.as_slice());
+            }
+        }
+    }
+
+    #[test]
+    fn repetition_probe_skips_small_files_and_long_unbroken_lines() {
+        use super::has_repeated_lines;
+        assert!(!has_repeated_lines(&b"short repeated line\n".repeat(10)));
+        let unbroken = vec![b'a'; crate::read::MAX_FILE_BYTES as usize];
+        assert!(!has_repeated_lines(&unbroken));
+    }
+
+    #[test]
+    fn identifier_ranges_match_reference_regex() {
+        let reference = regex::bytes::Regex::new(r"(?-u:[A-Za-z_][A-Za-z0-9_]*)").unwrap();
+        let check = |bytes: &[u8]| {
+            let expected: Vec<_> = reference
+                .find_iter(bytes)
+                .map(|m| (m.start(), m.end()))
+                .collect();
+            assert_eq!(identifier_ranges(bytes).collect::<Vec<_>>(), expected);
+            assert_eq!(
+                super::tokens_bytes(bytes).collect::<Vec<_>>(),
+                expected
+                    .iter()
+                    .map(|&(start, end)| &bytes[start..end])
+                    .collect::<Vec<_>>()
+            );
+        };
+        check(b"");
+        check(b"007alpha9..__1\xffA\xc3\xa9x\0trailing");
+        for len in 0..=24 {
+            let mut bytes = vec![b'a'; len];
+            bytes.extend_from_slice(b" a1234567._9");
+            for byte in 0..=255 {
+                bytes[len] = byte;
+                check(&bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn identifier_ranges_handle_file_limit_and_final_start_byte() {
+        let mut bytes = vec![b'a'; crate::read::MAX_FILE_BYTES as usize];
+        let len = bytes.len();
+        assert_eq!(identifier_ranges(&bytes).collect::<Vec<_>>(), [(0, len)]);
+        bytes.fill(b'9');
+        assert_eq!(identifier_ranges(&bytes).next(), None);
+        bytes[len - 1] = b'_';
+        assert_eq!(
+            identifier_ranges(&bytes).collect::<Vec<_>>(),
+            [(len - 1, len)]
+        );
+    }
+
+    #[test]
+    fn repeated_hits_survive_seen_table_growth_and_reset_between_files() {
+        use super::{CacheScratch, Query, Scratch, scan, scan_for_cache};
+        use std::fmt::Write;
+
+        // Force multiple table expansions between occurrences of a matching
+        // identifier, then reuse the same worker buffers for shorter files.
+        let mut text = String::from("refund_total ");
+        for i in 0..2048 {
+            write!(text, "item_{i} ").unwrap();
+        }
+        text.push_str("refund_total refund_total");
+        let query = Query::new("refund", &Default::default());
+        let mut cold = Scratch::default();
+        let mut warm = CacheScratch::default();
+        for (input, length, distinct, hits) in [
+            (text.as_bytes(), 2051, 2049, 3),
+            (b"123refund_total\xffrefund_total", 2, 1, 2),
+            (b"1234", 0, 0, 0),
+            (b"refund_total", 1, 1, 1),
+        ] {
+            let direct = scan(input, &query, &mut cold);
+            let cached = scan_for_cache(input, &mut warm).to_scan(&query);
+            for result in [&direct, &cached] {
+                assert_eq!(result.length, length);
+                assert_eq!(result.identifiers.len(), distinct);
+                assert_eq!(result.frequencies.as_slice(), [hits]);
+            }
+            assert_eq!(direct.identifiers, cached.identifiers);
+        }
+    }
 
     /// Every byte value in every one of the 8 positions, next to bytes of every kind, is marked
     /// exactly as `IDENT_CLASS` marks it.
