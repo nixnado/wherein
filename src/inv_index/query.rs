@@ -1041,7 +1041,7 @@ impl InvertedIndex {
         let reasons_target = if budget.attached == 0 {
             (5, false)
         } else {
-            (budget.attached + context::NEAR_TIE_EXTRA, true)
+            (budget.attached, true)
         };
         let (asked, scored, visible_count) = self.query_ranked(
             question,

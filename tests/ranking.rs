@@ -417,6 +417,118 @@ fn omitted_line_numbers_stay_exact_after_multiline_private_key_redaction() {
 }
 
 #[test]
+fn budget_attached_is_a_hard_cap_never_exceeded() {
+    // Five files that all score well — named explicitly in the question.
+    let directory = project(&[
+        ("alpha.rs", "pub fn alpha() {}\n"),
+        ("beta.rs", "pub fn beta() {}\n"),
+        ("gamma.rs", "pub fn gamma() {}\n"),
+        ("delta.rs", "pub fn delta() {}\n"),
+        ("epsilon.rs", "pub fn epsilon() {}\n"),
+    ]);
+    let question = "alpha beta gamma delta epsilon";
+
+    // limit = 0: nothing attached.
+    let zero = wherein::gather(
+        directory.path(),
+        Files::Git,
+        question,
+        Budget {
+            map: 4096,
+            files: 65536,
+            per_file: 65536,
+            attached: 0,
+        },
+    )
+    .unwrap();
+    assert_eq!(zero.attached().len(), 0, "attached=0 must attach nothing");
+
+    // limit = 1: exactly one file.
+    let one = wherein::gather(
+        directory.path(),
+        Files::Git,
+        question,
+        Budget {
+            map: 4096,
+            files: 65536,
+            per_file: 65536,
+            attached: 1,
+        },
+    )
+    .unwrap();
+    assert_eq!(one.attached().len(), 1, "attached=1 must never exceed 1");
+
+    // limit = 3: at most three files, even with five equally ranked candidates.
+    let three = wherein::gather(
+        directory.path(),
+        Files::Git,
+        question,
+        Budget {
+            map: 4096,
+            files: 65536,
+            per_file: 65536,
+            attached: 3,
+        },
+    )
+    .unwrap();
+    assert!(
+        three.attached().len() <= 3,
+        "attached=3 must never exceed 3, got {}",
+        three.attached().len()
+    );
+
+    // usize::MAX: byte budget is the real limit; must not overflow or panic.
+    let max = wherein::gather(
+        directory.path(),
+        Files::Git,
+        question,
+        Budget {
+            map: 4096,
+            files: 65536,
+            per_file: 65536,
+            attached: usize::MAX,
+        },
+    )
+    .unwrap();
+    // All five files are small, so the byte budget is the binding constraint.
+    assert!(
+        max.attached().len() <= 5,
+        "must not attach more files than exist"
+    );
+}
+
+#[test]
+fn near_tie_does_not_exceed_budget_with_tight_byte_budget() {
+    // Three files all named in the question, but the byte budget only fits two.
+    let body = "x ".repeat(300); // ~600 bytes each
+    let directory = project(&[
+        ("alpha.rs", &format!("// alpha\n{body}")),
+        ("beta.rs", &format!("// beta\n{body}")),
+        ("gamma.rs", &format!("// gamma\n{body}")),
+    ]);
+    let result = wherein::gather(
+        directory.path(),
+        Files::Git,
+        "alpha beta gamma",
+        Budget {
+            map: 512,
+            files: 1300,
+            per_file: 700,
+            attached: 3,
+        },
+    )
+    .unwrap();
+    // Byte budget limits actual attachment regardless of near-tie logic.
+    let total_bytes: usize = result.attached().iter().map(|a| a.bytes).sum();
+    assert!(total_bytes <= 1300, "byte budget exceeded: {total_bytes}");
+    assert!(
+        result.attached().len() <= 3,
+        "hard cap exceeded: {}",
+        result.attached().len()
+    );
+}
+
+#[test]
 fn plural_queries_match_singular_code_and_stop_word_queries_return_zero_score() {
     let dir = project(&[
         (

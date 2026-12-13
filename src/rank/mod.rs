@@ -138,28 +138,46 @@ pub(crate) fn mentions(text: &str, name: &str) -> bool {
 /// Whether the question is asking where something comes from (provenance / read-path).
 pub(crate) fn asks_provenance(question_lower: &str) -> bool {
     [
-        "source",
-        "sources",
         "comes from",
         "come from",
         "coming from",
         "where from",
-        "origin",
-        "populated",
+        "where does",
+        "where do",
+        "where is it",
+        "origin of",
+        "populated from",
+        "populated by",
         "read from",
         "fetched from",
+        "loaded from",
+        "pulled from",
+        "sourced from",
     ]
     .iter()
     .any(|cue| mentions(question_lower, cue))
 }
 
-/// Whether a file name starts with a read-path verb, indicating it serves data rather than writes
-/// it. Only the base file name (no directory) should be passed.
+/// Whether a file name starts with a read-path verb followed by a word boundary (uppercase,
+/// underscore, digit, or dot), so `ListInvoices` and `list_invoices` match but `Listener` does
+/// not. Only the base file name (no directory) should be passed.
 pub(crate) fn is_read_path(file_name: &str) -> bool {
     let lower = file_name.to_ascii_lowercase();
-    ["get", "find", "select", "fetch", "list", "load"]
-        .iter()
-        .any(|verb| lower.starts_with(verb))
+    for verb in &["get", "find", "select", "fetch", "list", "load"] {
+        if let Some(rest) = lower.strip_prefix(verb) {
+            // A word boundary after the verb: uppercase in original, underscore, digit, or dot.
+            // An empty rest means the file IS the verb (e.g. `get.sql`) — that counts too.
+            if rest.is_empty()
+                || rest.starts_with('_')
+                || rest.starts_with('.')
+                || rest.starts_with(|c: char| c.is_ascii_digit())
+                || file_name[verb.len()..].starts_with(|c: char| c.is_ascii_uppercase())
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Whether a file lives in a test folder or has a test-file name convention.
@@ -172,7 +190,7 @@ pub(crate) fn is_test_path(path: &str) -> bool {
         let folder = folder.to_ascii_lowercase();
         matches!(
             folder.as_str(),
-            "test" | "tests" | "_tests_" | "spec" | "e2e"
+            "test" | "tests" | "__tests__" | "_tests_" | "spec" | "e2e"
         ) || folder.ends_with("-tests")
             || folder.ends_with("_tests")
     }) {
@@ -212,7 +230,6 @@ impl Intent {
     }
 
     /// Adjusts `score` for `path` based on detected intent. No-ops when score is zero.
-    /// Also no-ops when neither provenance nor tests adjustment can fire for this path.
     pub(crate) fn adjust(&self, path: &str, score: f64) -> f64 {
         if score <= 0.0 {
             return score;
@@ -225,8 +242,9 @@ impl Intent {
         }
 
         if self.provenance {
-            let path_lower = path.to_ascii_lowercase();
-            let file_name = path_lower.rsplit('/').next().unwrap_or_default();
+            // Extract the file name and do a single ASCII-aware lowercase for the verb check,
+            // avoiding a heap allocation for the common all-ASCII case.
+            let file_name = path.rsplit('/').next().unwrap_or(path);
             if is_read_path(file_name) {
                 score += READ_PATH_BOOST;
             }
@@ -703,26 +721,38 @@ Why does DirCursor fail when round_refund_cents runs under retry_backoff?
 
     #[test]
     fn provenance_questions_favour_read_path() {
-        // asks_provenance: true for real cues, false for false triggers.
+        // asks_provenance: specific multi-word cues only.
         assert!(asks_provenance("where do the pillar scores come from?"));
-        assert!(asks_provenance("what is the source of the data"));
-        assert!(asks_provenance("where is this populated"));
+        assert!(asks_provenance("where does this value come from"));
+        assert!(asks_provenance("where is it populated from"));
         assert!(asks_provenance("where is this fetched from"));
+        assert!(asks_provenance("where does the config get loaded from"));
+        assert!(asks_provenance("what is the origin of this data"));
+        // These must NOT trigger provenance — single bare words are too broad.
+        assert!(!asks_provenance("show source code for invoice"));
         assert!(!asks_provenance("list all resources in the system"));
         assert!(!asks_provenance("show me the source_map"));
 
-        // is_read_path: matches read-verb file names; rejects non-matching ones.
-        assert!(is_read_path("GetClosedCaseQuality.sql"));
+        // is_read_path: verb must be followed by a word boundary (uppercase, _, digit, dot)
+        // so that Listener, loadable, finder etc. are not matched.
+        assert!(is_read_path("GetInvoices.sql"));
         assert!(is_read_path("findUserById.ts"));
         assert!(is_read_path("select_scores.sql"));
         assert!(is_read_path("fetch_config.py"));
+        assert!(is_read_path("ListInvoices.java"));
         assert!(is_read_path("list_items.rs"));
         assert!(is_read_path("loadSettings.java"));
+        assert!(is_read_path("Load.java")); // verb is the whole stem
+        // No word boundary after verb — must NOT match.
+        assert!(!is_read_path("Listener.rs"));
+        assert!(!is_read_path("finder.rs")); // 'finder' has no boundary after 'find'
+        assert!(!is_read_path("loader.rs")); // same
         assert!(!is_read_path("PutQualityRubric.sql"));
         assert!(!is_read_path("UpdateScores.sql"));
 
-        // is_test_path: detects test folders and naming conventions.
+        // is_test_path: detects test folders including __tests__, and naming conventions.
         assert!(is_test_path("src/test/OrderServiceTest.java"));
+        assert!(is_test_path("src/__tests__/billing.ts"));
         assert!(is_test_path("tests/billing.rs"));
         assert!(is_test_path("crh-api-tests/conftest.py"));
         assert!(is_test_path("e2e/checkout_flow.ts"));
@@ -737,12 +767,28 @@ Why does DirCursor fail when round_refund_cents runs under retry_backoff?
         assert!(!is_test_path("src/billing.rs"));
 
         // Intent::adjust: provenance boosts read-path files, test factor demotes test files.
-        let provenance_intent = Intent { provenance: true, tests: false };
-        let test_intent = Intent { provenance: false, tests: false };
+        let provenance_intent = Intent {
+            provenance: true,
+            tests: false,
+        };
+        let test_intent = Intent {
+            provenance: false,
+            tests: false,
+        };
 
         // A read-path file gets READ_PATH_BOOST added.
-        let boosted = provenance_intent.adjust("GetClosedCaseQuality.sql", 5.0);
-        assert!((boosted - (5.0 + READ_PATH_BOOST)).abs() < 1e-9, "boosted={boosted}");
+        let boosted = provenance_intent.adjust("GetInvoices.sql", 5.0);
+        assert!(
+            (boosted - (5.0 + READ_PATH_BOOST)).abs() < 1e-9,
+            "boosted={boosted}"
+        );
+
+        // Listener must not get boosted (no word boundary after "list").
+        let not_boosted = provenance_intent.adjust("Listener.rs", 5.0);
+        assert!(
+            (not_boosted - 5.0).abs() < 1e-9,
+            "not_boosted={not_boosted}"
+        );
 
         // A write-path file is unaffected by provenance intent.
         let unchanged = provenance_intent.adjust("PutQualityRubric.sql", 5.0);
@@ -750,15 +796,21 @@ Why does DirCursor fail when round_refund_cents runs under retry_backoff?
 
         // A test file is demoted when the question is not about tests.
         let demoted = test_intent.adjust("src/test/OrderServiceTest.java", 10.0);
-        assert!((demoted - 10.0 * TEST_FACTOR).abs() < 1e-9, "demoted={demoted}");
+        assert!(
+            (demoted - 10.0 * TEST_FACTOR).abs() < 1e-9,
+            "demoted={demoted}"
+        );
 
         // A test file is NOT demoted when the question IS about tests.
-        let tests_intent = Intent { provenance: false, tests: true };
+        let tests_intent = Intent {
+            provenance: false,
+            tests: true,
+        };
         let kept = tests_intent.adjust("src/test/OrderServiceTest.java", 10.0);
         assert!((kept - 10.0).abs() < 1e-9, "kept={kept}");
 
         // Zero-score files are never touched regardless of intent.
-        assert_eq!(provenance_intent.adjust("GetScores.sql", 0.0), 0.0);
+        assert_eq!(provenance_intent.adjust("GetInvoices.sql", 0.0), 0.0);
         assert_eq!(test_intent.adjust("src/test/Foo.java", 0.0), 0.0);
     }
 
