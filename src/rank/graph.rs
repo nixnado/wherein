@@ -92,42 +92,92 @@ pub(super) fn neighbour_scores(uses: &[Vec<u32>], scores: &[f64]) -> Vec<f64> {
         .collect()
 }
 
-/// Builds the compact radix-indexed flat definition table containing only symbols defined by
-/// `1..=Owners::MOST` files across `sources`. Returns `(defs, starts)`.
+/// Skip names confined to one file before building a large definition table.
+/// A slot records the first file (one-based), or SHARED once another file
+/// touches it. Hash collisions can only keep extra names for exact matching.
+struct SharedNames(Vec<u16>);
+
+impl SharedNames {
+    const SHARED: u16 = u16::MAX;
+    const MAX_SLOTS: usize = 1 << 20; // 2 MiB
+
+    fn for_dense_graph(sources: &[Source], definitions: usize) -> Option<Self> {
+        // Avoid an extra scan for small tables, saturated filters or files
+        // whose indices would overlap the shared marker.
+        if !(BUCKETS..=Self::MAX_SLOTS).contains(&definitions)
+            || sources.len() >= usize::from(Self::SHARED)
+        {
+            return None;
+        }
+        let slots = (definitions * 4).next_power_of_two().min(Self::MAX_SLOTS);
+        let identifiers: usize = sources
+            .iter()
+            .filter_map(|s| s.scan.as_ref())
+            .map(|scan| scan.identifiers.len())
+            .sum();
+        if identifiers > slots {
+            return None;
+        }
+
+        let mut owners = vec![0; slots];
+        for (file, source) in sources.iter().enumerate() {
+            let owner = (file + 1) as u16;
+            let uses = source
+                .scan
+                .as_ref()
+                .map_or(&[][..], |scan| &*scan.identifiers);
+            // Include definitions even when their scanner found no matching
+            // token. All owners must survive together for the ambiguity limit.
+            for &print in source.defines.iter().chain(uses) {
+                let slot = &mut owners[print as usize & (slots - 1)];
+                if *slot == 0 {
+                    *slot = owner;
+                } else if *slot != owner {
+                    *slot = Self::SHARED;
+                }
+            }
+        }
+        Some(Self(owners))
+    }
+
+    fn may_link(&self, print: u64) -> bool {
+        self.0[print as usize & (self.0.len() - 1)] == Self::SHARED
+    }
+}
+
+/// Build a radix table of candidate links with at most `Owners::MOST` owners.
 fn build_unique_defs(sources: &[Source]) -> (Vec<(u64, u32)>, Vec<u32>) {
     let total_defs: usize = sources.iter().map(|s| s.defines.len()).sum();
     if total_defs == 0 {
         return (Vec::new(), Vec::new());
     }
     let defines: Vec<&[u64]> = sources.iter().map(|source| &*source.defines).collect();
-    let mut defs = bucket_sorted_definitions(&defines, total_defs);
-    let mut write = 0usize;
-    let mut read = 0usize;
-    while read < defs.len() {
-        let print = defs[read].0;
-        let mut end = read + 1;
-        while end < defs.len() && defs[end].0 == print {
-            end += 1;
-        }
-        if end - read <= Owners::MOST {
-            if write != read {
-                defs.copy_within(read..end, write);
+    let shared = SharedNames::for_dense_graph(sources, total_defs);
+    let (mut defs, mut starts) = bucket_sorted_definitions(&defines, |print| {
+        shared.as_ref().is_none_or(|names| names.may_link(print))
+    });
+    // Fingerprints never span buckets. Compact ambiguous groups in place and
+    // adjust each bucket boundary instead of counting and prefix-summing again.
+    let mut read = 0;
+    let mut write = 0;
+    for boundary in &mut starts[1..] {
+        let stop = *boundary as usize;
+        while read < stop {
+            let mut end = read + 1;
+            while end < stop && defs[end].0 == defs[read].0 {
+                end += 1;
             }
-            write += end - read;
+            if end - read <= Owners::MOST {
+                if write != read {
+                    defs.copy_within(read..end, write);
+                }
+                write += end - read;
+            }
+            read = end;
         }
-        read = end;
+        *boundary = write as u32;
     }
     defs.truncate(write);
-    if defs.is_empty() {
-        return (Vec::new(), Vec::new());
-    }
-    let mut starts = vec![0u32; BUCKETS + 1];
-    for &(print, _) in &defs {
-        starts[bucket_of(print) + 1] += 1;
-    }
-    for i in 1..starts.len() {
-        starts[i] += starts[i - 1];
-    }
     (defs, starts)
 }
 
@@ -166,15 +216,17 @@ pub(super) fn full_neighbour_scores(sources: &[Source], direct: &[f64]) -> Vec<f
         return vec![0.0; sources.len()];
     }
 
-    let uses: Vec<Vec<u32>> = crate::read::parallel(
+    let uses: Vec<Vec<u32>> = crate::read::parallel_indexed(
         sources,
         || (),
-        |(), source| {
+        |(), file, source| {
             let mut files: Vec<u32> = Vec::new();
             if let Some(scan) = &source.scan {
                 for &print in scan.identifiers.iter() {
                     for &(_, owner) in lookup_def_slice(&defs, &starts, print) {
-                        files.push(owner);
+                        if owner as usize != file {
+                            files.push(owner);
+                        }
                     }
                 }
             }
@@ -186,37 +238,46 @@ pub(super) fn full_neighbour_scores(sources: &[Source], direct: &[f64]) -> Vec<f
     neighbour_scores(&uses, direct)
 }
 
-/// Every `(fingerprint, file)` pair of `defines` (one fingerprint list per file), sorted ascending, in the same order a
-/// global `sort_unstable` would give. A counting pass scatters the pairs into 65,536 buckets by
-/// the fingerprint's top 16 bits (an order-preserving key), so only each small bucket is
-/// compared and sorted: linear time instead of a 240,000-pair comparison sort on dense repos.
-fn bucket_sorted_definitions(defines: &[&[u64]], total_defs: usize) -> Vec<(u64, u32)> {
-    let mut next = vec![0usize; BUCKETS + 1];
+/// Count and scatter retained definitions by their top 16 bits, then sort
+/// each bucket to obtain the same order as a global sort.
+fn bucket_sorted_definitions(
+    defines: &[&[u64]],
+    keep: impl Fn(u64) -> bool,
+) -> (Vec<(u64, u32)>, Vec<u32>) {
+    // At most 250,000 files times 200 definitions, safely within u32.
+    let mut starts = vec![0u32; BUCKETS + 1];
     for prints in defines {
         for &print in prints.iter() {
-            next[bucket_of(print) + 1] += 1;
+            if keep(print) {
+                starts[bucket_of(print)] += 1;
+            }
         }
     }
-    for index in 1..next.len() {
-        next[index] += next[index - 1];
+    for index in 1..starts.len() {
+        starts[index] += starts[index - 1];
     }
-    let starts = next.clone();
-    let mut defs = vec![(0u64, 0u32); total_defs];
+
+    // Fill each bucket backwards from its exclusive end. The cursors then
+    // give the start offsets, with the total in the final sentinel slot.
+    let mut defs = vec![(0u64, 0u32); starts[BUCKETS] as usize];
     for (index, prints) in defines.iter().enumerate() {
         let file = u32::try_from(index).unwrap_or(u32::MAX);
         for &print in prints.iter() {
-            let slot = &mut next[bucket_of(print)];
-            defs[*slot] = (print, file);
-            *slot += 1;
+            if !keep(print) {
+                continue;
+            }
+            let slot = &mut starts[bucket_of(print)];
+            *slot -= 1;
+            defs[*slot as usize] = (print, file);
         }
     }
     for window in starts.windows(2) {
-        let pairs = &mut defs[window[0]..window[1]];
+        let pairs = &mut defs[window[0] as usize..window[1] as usize];
         if pairs.len() > 1 {
             pairs.sort_unstable();
         }
     }
-    defs
+    (defs, starts)
 }
 
 /// Threshold above which [`active_neighbour_scores`] uses the compact radix definition table
@@ -479,7 +540,102 @@ fn finish_active_neighbours(
 
 #[cfg(test)]
 mod tests {
-    use super::bucket_sorted_definitions;
+    use super::{Owners, Source, bucket_sorted_definitions, build_unique_defs, lookup_def_slice};
+    use crate::rank::Hits;
+
+    #[test]
+    fn dense_filter_preserves_links_and_rejects_collisions_and_ambiguous_names() {
+        use super::{
+            active_neighbour_scores_radix, active_neighbour_scores_small, full_neighbour_scores,
+        };
+        use crate::rank::{Scan, scan::Frequencies};
+
+        // Enough definitions to take the dense path. Most names occur only
+        // in their defining file, including names referenced there.
+        let mut sources = Vec::new();
+        for file in 0..512u64 {
+            let mut names: Vec<_> = (file * 128..(file + 1) * 128).collect();
+            let mut uses = names.clone();
+            if file < 5 {
+                names.push(u64::MAX); // Too many owners, even without local uses.
+            }
+            match file {
+                0 => uses.extend([128, 129, u64::MAX]), // Two links to file 1.
+                1 => uses.push(0),                      // Reciprocal link counts only once.
+                2 => uses.push(1 << 32), // Same filter slot as 0, different fingerprint.
+                3 => uses.push(512),     // File 4 defines this without a local use.
+                4 => uses.clear(),
+                _ => {}
+            }
+            sources.push(Source {
+                path: format!("{file}.rs"),
+                size: 0,
+                defines: names.into(),
+                hits: Hits {
+                    path: 0,
+                    definition: Vec::new(),
+                },
+                scan: Some(Scan {
+                    frequencies: Frequencies::zeros(0),
+                    length: uses.len() as u32,
+                    identifiers: uses.into(),
+                }),
+            });
+        }
+        let (defs, starts) = build_unique_defs(&sources);
+        assert!(
+            lookup_def_slice(&defs, &starts, 2).is_empty(),
+            "local name survived"
+        );
+        assert!(lookup_def_slice(&defs, &starts, u64::MAX).is_empty());
+
+        let mut scores = vec![0.0; sources.len()];
+        let active: Vec<_> = (0..90).collect();
+        scores[..active.len()].fill(1.0);
+        let expected = active_neighbour_scores_small(&sources, &scores, &active);
+        assert_eq!(&expected[..5], &[1.0, 1.0, 0.0, 1.0, 1.0]);
+        assert_eq!(full_neighbour_scores(&sources, &scores), expected);
+        assert_eq!(
+            active_neighbour_scores_radix(&sources, &scores, &active),
+            expected
+        );
+    }
+
+    #[test]
+    fn compaction_preserves_bucket_boundaries_after_ambiguous_names() {
+        // Drop two groups with too many owners. Retain the adjacent name at
+        // the owner limit, and a single definition in the last bucket.
+        let sources: Vec<_> = (0..=Owners::MOST)
+            .map(|file| {
+                let mut names = vec![0, 1 << 48];
+                if file < Owners::MOST {
+                    names.push(1);
+                }
+                if file == 0 {
+                    names.push(u64::MAX);
+                }
+                Source {
+                    path: format!("{file}.rs"),
+                    size: 0,
+                    defines: names.into(),
+                    hits: Hits {
+                        path: 0,
+                        definition: Vec::new(),
+                    },
+                    scan: None,
+                }
+            })
+            .collect();
+        let (defs, starts) = build_unique_defs(&sources);
+        for key in [0, 1 << 48, 2 << 48, u64::MAX - 1] {
+            assert!(lookup_def_slice(&defs, &starts, key).is_empty());
+        }
+        assert_eq!(
+            lookup_def_slice(&defs, &starts, 1),
+            &[(1, 0), (1, 1), (1, 2), (1, 3)]
+        );
+        assert_eq!(lookup_def_slice(&defs, &starts, u64::MAX), &[(u64::MAX, 0)]);
+    }
 
     /// The bucketed sort must give exactly the order of a global comparison sort, including
     /// duplicate fingerprints, shared top-16-bit buckets and the extremes of the key range.
@@ -506,13 +662,12 @@ mod tests {
         files.push(vec![0, u64::MAX, 0, u64::MAX]);
         files.push(Vec::new());
         let defines: Vec<&[u64]> = files.iter().map(Vec::as_slice).collect();
-        let total: usize = defines.iter().map(|prints| prints.len()).sum();
         let mut expected: Vec<(u64, u32)> = defines
             .iter()
             .enumerate()
             .flat_map(|(file, prints)| prints.iter().map(move |&print| (print, file as u32)))
             .collect();
         expected.sort_unstable();
-        assert_eq!(bucket_sorted_definitions(&defines, total), expected);
+        assert_eq!(bucket_sorted_definitions(&defines, |_| true).0, expected);
     }
 }
