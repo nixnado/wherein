@@ -1,6 +1,6 @@
 # Comparing `wherein` with other CLI tools (from a coding agent's point of view)
 
-These tools solve overlapping parts of the same problem: getting the right code out of a repository and into a language model or coding agent. Each one makes different tradeoffs. This document compares what an agent receives, how fast each tool runs on macOS and Linux (via Podman), how many tokens it spends, and how each one behaves on an untrusted repository.
+These tools solve overlapping parts of the same problem: getting the right code out of a repository and into a language model or coding agent. Each one makes different tradeoffs. This document compares what an agent receives, available timings on macOS and native Linux, how many tokens it spends, and how each one behaves on an untrusted repository.
 
 Nothing here is meant to put other tools down. Several of these tools do things `wherein` intentionally does not do, and those cases are called out directly.
 
@@ -9,13 +9,35 @@ Nothing here is meant to put other tools down. Several of these tools do things 
 All `wherein` timings below use the **default configuration** (no `--config` file; built-in filters and 34 redaction rules) with cold process starts and files warm in the OS page cache (best of 15 runs; medians are also printed by the scripts). Explicit `--config` overrides are documented with examples in [docs/USAGE.md](USAGE.md).
 
 What you can reproduce directly from this repository:
-- **Synthetic 5k and 2k-dense benchmarks (both ASK and `--agent`) + self-repo Q1 (macOS and Linux via Podman):** [`scripts/bench.py`](https://github.com/nixnado/wherein/blob/main/scripts/bench.py) (`python3 scripts/bench.py --runs 15 --self-repo .`, plus the Podman command in the script docstring).
+- **Synthetic 5k and 2k-dense benchmarks (both ASK and `--agent`) on macOS and native Linux, plus the macOS self-repo snapshot:** [`scripts/bench.py`](https://github.com/nixnado/wherein/blob/main/scripts/bench.py) (`python3 scripts/bench.py --runs 15 --self-repo .`, using a release build on the host).
 - **Multi-turn `Workspace` warm-query timings (both repeated Q1 and distinct follow-up Q2) and cold-vs-warm identity check:** [`examples/bench_workspace.rs`](https://github.com/nixnado/wherein/blob/main/examples/bench_workspace.rs) (`cargo run --release --example bench_workspace -- /tmp/wherein-bench-5k /tmp/wherein-bench-2k-dense`).
-- **Historical external-tool snapshot (`probe`, `repomix`, `gitingest`, `files-to-prompt`) and the 6-query self-repo snapshot:** measured in an earlier local snapshot when those external tools were installed alongside `wherein` at a 24-file repo state. They are not run automatically by `scripts/bench.py`, and are kept clearly separated from the current 45-file `wherein` measurements below.
+- **Historical external-tool snapshot (`probe`, `repomix`, `gitingest`, `files-to-prompt`) and the 6-query self-repo snapshot:** measured in an earlier local snapshot when those external tools were installed alongside `wherein` at a 24-file repo state. They are not run automatically by `scripts/bench.py`, and are kept clearly separated from the 45-file `wherein` measurements below.
+
+To profile Linux locally, run these commands from the repository root. The benchmark uses the default configuration and checks warm output against cold output. Use its untraced timings for comparisons. Tracing slows down file operations, and some kernels restrict performance counters.
+
+```bash
+cargo test --locked --test workspace linux_
+cargo build --release --locked
+bench_dir=$(mktemp -d)
+TMPDIR="$bench_dir" python3 scripts/bench.py --runs 15 --self-repo . --with-stdio
+question="where are refunds rounded and how does the retry backoff work"
+for repo in . "$bench_dir/wherein-bench-5k" "$bench_dir/wherein-bench-2k-dense"; do
+    echo "$repo"
+    perf stat -r 5 -- target/release/wherein -C "$repo" "$question" >/dev/null
+    strace -f -c -- target/release/wherein -C "$repo" "$question" >/dev/null
+done
+```
+
+The fixtures remain in `$bench_dir` for repeat runs. Reuse the same directory, toolchain and host when comparing changes.
+Compare best-of-15 numbers with the published Linux column and use paired medians to judge local changes.
+Record the CPU model, available cores and whether Git configuration comes from the environment.
+For example, an editor can set `GIT_CONFIG_COUNT` for remote access. Up to 64 entries confined to
+`http` and `credential` settings still permit the native index reader. Other sections, including
+`core.excludesFile`, make Git list the files itself. Keep the same environment for both builds.
 
 Environments measured (files warm in the OS page cache):
-- **macOS:** Apple M1 Pro (8 cores; synthetic 5k/2k baseline on `rustc 1.98.1`, current 45-file self-repo recheck on `rustc 1.100.0`), `ripgrep 15.1.0`, `probe-code 0.6.0`, `repomix 1.19.0`, `gitingest 0.3.1`, `files-to-prompt 0.6`.
-- **Linux (Podman):** `Linux 6.17.7-300.fc43.aarch64` (`docker.io/library/rust:1.98-trixie`), `ripgrep 14.1.1`, `probe-code 0.6.0`, `repomix 1.19.0`, `gitingest 0.3.1`, `files-to-prompt 0.6`.
+- **macOS:** Apple M1 Pro (8 cores; synthetic 5k/2k baseline on `rustc 1.98.1`, 45-file self-repo recheck on `rustc 1.100.0`), `ripgrep 15.1.0`, `probe-code 0.6.0`, `repomix 1.19.0`, `gitingest 0.3.1`, `files-to-prompt 0.6`.
+- **Native Linux:** Intel Core i5-10210U laptop (4 cores, 8 threads), `7.0.0-48-generic` x86-64, `rustc 1.98.0`, `ripgrep 15.2.0`. The Linux timings cover the two synthetic repositories. CPU, operating system and toolchain differ across hosts, so these runs cannot isolate the effect of the OS or containerization.
 
 Token counts are rough estimates (`bytes / 4`). Binary and repository sizes use binary MiB (`1024^2` bytes) with decimal MB noted where helpful.
 
@@ -23,7 +45,7 @@ Token counts are rough estimates (`bytes / 4`). Binary and repository sizes use 
 |---|---|---|---|
 | `wherein` | `0.2.0` | Native Rust binary (`2.39 MiB` macOS), `#![forbid(unsafe_code)]` | Question-driven file ranking, safe budgeted context, and agent starting points |
 | `probe` (`@probelabs/probe`) | `0.6.0` | Native Rust binary (`55.0 MiB` / `57.7 MB`, bundles tree-sitter grammars) | BM25 + tree-sitter AST code search and block extraction for AI agents |
-| `ripgrep` (`rg`) | `15.1.0` / `14.1.1` | Native Rust binary | Fast regex and literal text search |
+| `ripgrep` (`rg`) | `15.1.0` / `15.2.0` | Native Rust binary | Fast regex and literal text search |
 | `repomix` | `1.19.0` | Node.js CLI (`repomix` + `secretlint` + tree-sitter) | Pack a whole repository into one AI-ready file, with optional AST compression |
 | `gitingest` | `0.3.1` | Python CLI | Turn a local folder or remote GitHub URL into a single prompt digest |
 | `files-to-prompt` | `0.6` | Python CLI | Fast, composable Unix pipe tool to concatenate selected files for prompts |
@@ -38,42 +60,42 @@ To answer this question accurately in `wherein`'s own codebase, an agent needs t
 - `src/redact/mod.rs` (private key redaction and token rules)
 - `src/context.rs` (`strip_controls`, which strips ANSI escape codes before calling `redact::secrets`)
 
-### Current `wherein` output on this repository (45 files, reproducible via `scripts/bench.py --runs 15 --self-repo .`)
+### macOS self-repository snapshot (45 files)
 
-| Command | macOS best | Linux (Podman) best | Output bytes | ~Tokens | What the agent gets today |
-|---|---:|---:|---:|---:|---|
-| `wherein "<question>"` (ASK mode) | `10.2 ms` | `6.6 ms` | `11,752` | `2,938` | Grounding preamble, 45-file map, and line-marked excerpts of `src/config.rs`, `src/redact/mod.rs`, and `tests/security.rs` |
-| `wherein --agent "<question>"` | `6.2 ms` | `2.6 ms` | `3,383` | `845` | Ranked 45-file map, outlines, and 5 seeds: `tests/security.rs`, `src/redact/mod.rs`, `docs/COMPARISON.md`, `src/config.rs`, `src/files.rs` |
-| `wherein --list 5 "<question>"` | `5.9 ms` | `2.4 ms` | `232` | `58` | Top 5 matching files with scores and reasons |
+| Command | macOS best | Output bytes | ~Tokens | What the agent received |
+|---|---:|---:|---:|---|
+| `wherein "<question>"` (ASK mode) | `10.2 ms` | `11,752` | `2,938` | Grounding preamble, 45-file map, and line-marked excerpts of `src/config.rs`, `src/redact/mod.rs`, and `tests/security.rs` |
+| `wherein --agent "<question>"` | `6.2 ms` | `3,383` | `845` | Ranked 45-file map, outlines, and 5 seeds: `tests/security.rs`, `src/redact/mod.rs`, `docs/COMPARISON.md`, `src/config.rs`, `src/files.rs` |
+| `wherein --list 5 "<question>"` | `5.9 ms` | `232` | `58` | Top 5 matching files with scores and reasons |
 
-Notice an honest self-repo lesson here: because `docs/COMPARISON.md` and the security integration tests (`tests/security.rs`) mention Q1's exact terms, they rank ahead of `src/context.rs` in `--agent` seeds (so Q1 Recall@5 on the current 45-file repo is 50%, not 100%), and `ASK` mode attaches `src/config.rs`, `src/redact/mod.rs` and `tests/security.rs`. A coding agent still sees `src/context.rs` in the project map, and this shows why a project's own docs and tests can skew self-repo benchmarks.
+Notice an honest self-repo lesson here: because `docs/COMPARISON.md` and the security integration tests (`tests/security.rs`) mention Q1's exact terms, they rank ahead of `src/context.rs` in `--agent` seeds (so Q1 Recall@5 on the 45-file repo is 50%, not 100%), and `ASK` mode attaches `src/config.rs`, `src/redact/mod.rs` and `tests/security.rs`. A coding agent still sees `src/context.rs` in the project map, and this shows why a project's own docs and tests can skew self-repo benchmarks.
 
 ### Historical external-tool snapshot (measured earlier at the 24-file repo state; not directly comparable to the 45-file table above)
 
-| Tool and command | macOS best | Linux (Podman) best | Output bytes | ~Tokens | What the agent got at the 24-file state |
-|---|---:|---:|---:|---:|---|
-| `rg -n -i "redact\|ansi\|private.key" .` | `7.8 ms` | `3.0 ms` | `14,260` | `3,565` | Matching lines with line numbers across the matching files (requires crafting a regex first) |
-| `probe search "<question>" .` | `3,942 ms` | `4,642 ms` | `72,750` | `18,187` | Tree-sitter AST code blocks across 12+ files, including both `src/redact.rs` and `src/context.rs` |
-| `probe search "secret redact ansi escape private key" . --max-tokens 10000` | `1,687 ms` | `2,077 ms` | `35,239` | `8,809` | Budgeted tree-sitter AST blocks across the top matching files |
-| `repomix --stdout .` | `245 ms` | `422 ms` | `316,703` | `79,175` | Entire repository packed into one document with tree header |
-| `repomix --compress --stdout .` | `300 ms` | `534 ms` | `122,334` | `30,583` | Entire repository with function/type bodies stripped via tree-sitter |
-| `gitingest . -o -` | `601 ms` | `468 ms` | `372,598` | `93,149` | Directory tree plus full contents of every tracked file |
-| `files-to-prompt . --ignore target` | `44.7 ms` | `30.4 ms` | `372,900` | `93,225` | Concatenated file contents (without `--ignore target`, default `files-to-prompt .` walked `target/` and emitted `5.3 MB`) |
+| Tool and command | macOS best | Output bytes | ~Tokens | What the agent got at the 24-file state |
+|---|---:|---:|---:|---|
+| `rg -n -i "redact\|ansi\|private.key" .` | `7.8 ms` | `14,260` | `3,565` | Matching lines with line numbers across the matching files (requires crafting a regex first) |
+| `probe search "<question>" .` | `3,942 ms` | `72,750` | `18,187` | Tree-sitter AST code blocks across 12+ files, including both `src/redact.rs` and `src/context.rs` |
+| `probe search "secret redact ansi escape private key" . --max-tokens 10000` | `1,687 ms` | `35,239` | `8,809` | Budgeted tree-sitter AST blocks across the top matching files |
+| `repomix --stdout .` | `245 ms` | `316,703` | `79,175` | Entire repository packed into one document with tree header |
+| `repomix --compress --stdout .` | `300 ms` | `122,334` | `30,583` | Entire repository with function/type bodies stripped via tree-sitter |
+| `gitingest . -o -` | `601 ms` | `372,598` | `93,149` | Directory tree plus full contents of every tracked file |
+| `files-to-prompt . --ignore target` | `44.7 ms` | `372,900` | `93,225` | Concatenated file contents (without `--ignore target`, default `files-to-prompt .` walked `target/` and emitted `5.3 MB`) |
 
 ### Honest review of what an agent experiences with each output
 
-- **`wherein` (`ASK` mode)**: Compact (`~2.9k tokens`, `6.6 ms` on Linux, `10.2 ms` on macOS) and marks omitted line ranges (`[... lines 7-18 not shown ...]`, preserving exact original line numbers even when multi-line private keys collapse to `[redacted]`). On large repositories, the ASK map summarizes folders alphabetically so the full repo layout fits while staying identical across turns for prompt-prefix caching. **Tradeoff:** `Budget::ASK` allows up to 3 attached files within a `10 KiB` total file budget; when 2 large files fill that `10 KiB` budget, remaining files stay in the map rather than being attached.
-- **`wherein --agent`**: Built for tool-calling coding agents. In `2.6 ms` on Linux (`6.2 ms` on macOS) and `~845 tokens`, it returns the ranked map, outlines, and five explicit seeds with reasons.
-- **`probe`**: Returned complete, clean tree-sitter AST blocks for both `src/redact.rs` and `src/context.rs` in one call, with real line numbers and no missed functions. That AST precision is `probe`'s biggest strength. **Measurement caveat:** `probe` was much slower on this small repo (`1.7 s` to `4.6 s`) than on the 5,000-file synthetic repo below (`290 ms`), likely because the 10-word natural-language query matched many files (forcing tree-sitter AST parsing across 12+ files, or walking build artifacts) whereas the 4-word synthetic query matched only 1 file out of 5,000. Because of that artifact, do not extrapolate small-repo `probe` latency ratios to general workloads.
-- **`ripgrep` (`rg`)**: Fastest raw search (`3.0 ms` on Linux, `7.8 ms` on macOS) and found all relevant lines across both files. Its tradeoff is that an agent has to craft the regex (`redact|ansi|private.key`) and then do follow-up file reads because grep lines lack a project map, ranking, and surrounding function bodies.
+- **`wherein` (`ASK` mode)**: Compact (`~2.9k tokens`, `10.2 ms` on macOS) and marks omitted line ranges (`[... lines 7-18 not shown ...]`, preserving exact original line numbers even when multi-line private keys collapse to `[redacted]`). On large repositories, the ASK map summarizes folders alphabetically so the full repo layout fits while staying identical across turns for prompt-prefix caching. **Tradeoff:** `Budget::ASK` allows up to 3 attached files within a `10 KiB` total file budget; when 2 large files fill that `10 KiB` budget, remaining files stay in the map rather than being attached.
+- **`wherein --agent`**: Built for tool-calling coding agents. In `6.2 ms` on macOS and `~845 tokens`, it returns the ranked map, outlines, and five explicit seeds with reasons.
+- **`probe`**: Returned complete, clean tree-sitter AST blocks for both `src/redact.rs` and `src/context.rs` in one call, with real line numbers and no missed functions. That AST precision is `probe`'s biggest strength. **Measurement caveat:** `probe` was much slower on this small repo (`1.7 s` to `3.9 s`) than on the 5,000-file synthetic repo below (`290 ms`), likely because the 10-word natural-language query matched many files (forcing tree-sitter AST parsing across 12+ files, or walking build artifacts) whereas the 4-word synthetic query matched only 1 file out of 5,000. Because of that artifact, do not extrapolate small-repo `probe` latency ratios to general workloads.
+- **`ripgrep` (`rg`)**: Fastest raw search (`7.8 ms` on macOS) and found all relevant lines across both files. Its tradeoff is that an agent has to craft the regex (`redact|ansi|private.key`) and then do follow-up file reads because grep lines lack a project map, ranking, and surrounding function bodies.
 - **`repomix` and `gitingest`**: For a small repo, packing the whole codebase guarantees nothing is missed by a ranking heuristic. `repomix --compress` cut the 24-file repo from `~79k` down to `~31k tokens` while preserving signatures, and both tools also work on remote GitHub repositories without manual cloning. Their tradeoff appears as soon as a repository grows beyond a few dozen files.
-- **`files-to-prompt`**: Fast (`30.4 ms` on Linux, `44.7 ms` on macOS) and shines when paired with another filter (for example `fd ... | files-to-prompt --cxml`). On its own, it does not rank, excerpt, or redact.
+- **`files-to-prompt`**: Fast (`44.7 ms` on macOS) and shines when paired with another filter (for example `fd ... | files-to-prompt --cxml`). On its own, it does not rank, excerpt, or redact.
 
 ---
 
 ## 2. Historical 6-query snapshot (24-file repo state)
 
-To test multi-line prompts, pasted source code, and stack traces beyond a one-line question, we ran a 6-query snapshot against `wherein` at its earlier **24-file** state (on Linux aarch64 in Podman):
+To test multi-line prompts, pasted source code, and stack traces beyond a one-line question, we ran a 6-query snapshot against `wherein` at its earlier **24-file** state on Linux aarch64 in Podman. Only output quality and token counts are retained from that run.
 
 | ID | Prompt type | Ground-truth files |
 |---|---|---|
@@ -84,29 +106,28 @@ To test multi-line prompts, pasted source code, and stack traces beyond a one-li
 | **Q5** | Multi-line config & security audit question (`--config`, `allow_redact`, `ignore_regex`, symlinks, bypasses) | `src/config.rs`, `src/main.rs` |
 | **Q6** | Conceptual / non-exact vocabulary query (`"how does git tracked file discovery avoid slow subprocess startup?"`) | `src/git.rs`, `src/index.rs` |
 
-**Methodological limits:** This snapshot is an author-graded sanity check on `wherein`'s own 24-file repository, not an independent IR benchmark; the 6-query harness is not committed, and as noted in Section 1, adding `docs/COMPARISON.md` and more tests has since shifted Q1's self-repo Recall@5 on the current 45-file repo from 100% to 50%. Ranked and unranked tools are separated below so ranking metrics (`Top-1`, `MRR`) are only reported where ranking actually applies.
+**Methodological limits:** This snapshot is an author-graded sanity check on `wherein`'s own 24-file repository, not an independent IR benchmark; the 6-query harness is not committed, and as noted in Section 1, adding `docs/COMPARISON.md` and more tests has since shifted Q1's self-repo Recall@5 on the 45-file repo from 100% to 50%. Ranked and unranked tools are separated below so ranking metrics (`Top-1`, `MRR`) are only reported where ranking actually applies.
 
-### Ranked tools (Linux aarch64 in Podman, historical 24-file snapshot)
+### Ranked tools (historical 24-file snapshot)
 
-| Tool and query input | Avg Recall@5 | Top-1 | MRR | Avg Tokens | Avg ms | Queries hit |
-|---|---:|---:|---:|---:|---:|---:|
-| **`wherein --agent` (raw prompt via stdin)** | **70.8%** | **83%** | **0.92** | **897** | **3.4 ms** | **6/6** |
-| **`wherein` ASK (raw prompt, attached files)** | 58.3% | N/A (alpha-sorted)* | N/A (alpha-sorted)* | 2,813 | 4.2 ms | 6/6 |
-| `probe` (raw prompt, `--max-tokens 10000`) | 66.7% | 67% | 0.83 | 8,839 | 5,025 ms** | 6/6 |
-| `probe` (hand-tuned keywords, `--max-tokens 10000`) | **83.3%** | **83%** | **0.88** | 8,126 | 3,173 ms** | 6/6 |
+| Tool and query input | Avg Recall@5 | Top-1 | MRR | Avg Tokens | Queries hit |
+|---|---:|---:|---:|---:|---:|
+| **`wherein --agent` (raw prompt via stdin)** | **70.8%** | **83%** | **0.92** | **897** | **6/6** |
+| **`wherein` ASK (raw prompt, attached files)** | 58.3% | N/A (alpha-sorted)* | N/A (alpha-sorted)* | 2,813 | 6/6 |
+| `probe` (raw prompt, `--max-tokens 10000`) | 66.7% | 67% | 0.83 | 8,839 | 6/6 |
+| `probe` (hand-tuned keywords, `--max-tokens 10000`) | **83.3%** | **83%** | **0.88** | 8,126 | 6/6 |
 
 *\*In `wherein ASK` mode, attached files are sorted alphabetically by path for prompt-prefix cache stability, so Top-1 and MRR on attached order are not meaningful.*
-*\*\*Small-repo `probe` latency includes the multi-file AST / artifact caveat noted in Section 1; see Section 3 for `probe`'s `290 ms` timing on the 5,000-file synthetic repo.*
 
 ### Unranked search and whole-repo packers (same historical 24-file snapshot)
 
-| Tool and query input | Target files present | Avg Tokens | Avg ms | Queries hit |
-|---|---:|---:|---:|---:|
-| `rg` (raw multi-line prompt passed literally) | 0.0% | 1 | 2.8 ms | 0/6 |
-| `rg` (hand-crafted regex per query, all matching files) | 83.3% | 2,104 | 3.5 ms | 6/6 |
-| `repomix --compress` (whole repo) | 92%* | 32,652 | 581 ms | 6/6 |
-| `gitingest` (whole repo) | 100% | 109,041 | 5,306 ms | 6/6 |
-| `files-to-prompt --ignore target` (whole repo) | 100% | 109,144 | 32.3 ms | 6/6 |
+| Tool and query input | Target files present | Avg Tokens | Queries hit |
+|---|---:|---:|---:|
+| `rg` (raw multi-line prompt passed literally) | 0.0% | 1 | 0/6 |
+| `rg` (hand-crafted regex per query, all matching files) | 83.3% | 2,104 | 6/6 |
+| `repomix --compress` (whole repo) | 92%* | 32,652 | 6/6 |
+| `gitingest` (whole repo) | 100% | 109,041 | 6/6 |
+| `files-to-prompt --ignore target` (whole repo) | 100% | 109,144 | 6/6 |
 
 *\*`repomix --compress` scored 92% instead of 100% because built-in `secretlint` dropped `src/redact.rs` (which contains dummy example tokens in its unit tests).*
 
@@ -124,36 +145,59 @@ To test multi-line prompts, pasted source code, and stack traces beyond a one-li
 
 (`wherein` ASK, `wherein --agent`, and `rg -i -c` rows below are freshly measured and reproducible via `python3 scripts/bench.py --runs 15`; `probe`, `files-to-prompt`, `repomix`, and `gitingest` rows are from the local competitor snapshot on the same generated repository.)
 
-| Tool and command | macOS best | Linux (Podman) best | Output bytes | ~Tokens | Notes |
+| Tool and command | macOS best | Native Linux best | Output bytes | ~Tokens | Notes |
 |---|---:|---:|---:|---:|---|
-| `wherein "<question>"` (ASK) | `54.4 ms` | `28.5 ms` | `9,693` | `2,423` | Folder-summarized map + exact matching file excerpt (`9.9 MiB` peak RSS on macOS) |
-| `wherein --agent "<question>"` | `54.0 ms` | `28.2 ms` | `2,873` | `718` | Ranked map + starting seeds |
-| `rg -i -c "refund\|retry\|backoff\|round"` | `47.1 ms` | `15.1 ms`* | `332` | `83` | Lower-bound match-count scan (requires known keywords; `rg` scans without a file-count cap while `wherein` caps indexing at 250,000 files) |
-| `probe search "refund round retry backoff" . --max-tokens 10000` | `290 ms` | `768 ms` | `510` | `127` | Found the exact 4-line `round_refund_cents` function via tree-sitter AST (4-word query hit only 1 file) |
-| `files-to-prompt .` | `304 ms` | `459 ms` | `49,484,272` | `12,371,068` | Fast raw dump; meant to be fed a pre-filtered list of paths |
-| `repomix --stdout .` | `1,483 ms` | `1,889 ms` | `49,511,864` | `12,377,966` | Full repo pack; far exceeds any model context window without `--include` |
-| `repomix --compress --stdout .` | `2,355 ms` | `4,780 ms` | `33,106,023` | `8,276,505` | Compressed signatures across all 5,000 files; still needs `--include` |
-| `gitingest . -o -` | `5,691 ms` | `6,081 ms` | `50,021,521` | `12,505,380` | Full repo dump; needs include/exclude patterns at this scale |
+| `wherein "<question>"` (ASK) | `54.4 ms` | `56.55 ms` | `9,693` | `2,423` | Folder-summarized map + exact matching file excerpt (`9.9 MiB` peak RSS on macOS) |
+| `wherein --agent "<question>"` | `54.0 ms` | `47.62 ms` | `2,873` | `718` | Ranked map + starting seeds |
+| `rg -i -c "refund\|retry\|backoff\|round"` | `47.1 ms` | `18.1 ms` | `332` | `83` | Lower-bound match-count scan (requires known keywords; `rg` scans without a file-count cap while `wherein` caps indexing at 250,000 files) |
+| `probe search "refund round retry backoff" . --max-tokens 10000` | `290 ms` | — | `510` | `127` | Found the exact 4-line `round_refund_cents` function via tree-sitter AST (4-word query hit only 1 file) |
+| `files-to-prompt .` | `304 ms` | — | `49,484,272` | `12,371,068` | Fast raw dump; meant to be fed a pre-filtered list of paths |
+| `repomix --stdout .` | `1,483 ms` | — | `49,511,864` | `12,377,966` | Full repo pack; far exceeds any model context window without `--include` |
+| `repomix --compress --stdout .` | `2,355 ms` | — | `33,106,023` | `8,276,505` | Compressed signatures across all 5,000 files; still needs `--include` |
+| `gitingest . -o -` | `5,691 ms` | — | `50,021,521` | `12,505,380` | Full repo dump; needs include/exclude patterns at this scale |
 
-*\*Linux `rg` number from the Podman image with `ripgrep 14.1.1` installed; `docker.io/library/rust:1.98-trixie` does not preinstall `rg`.*
+A dash indicates that the tool was not measured on the native Linux host. The external-tool output sizes come from the historical snapshot. The size of `rg` output varies with the fixture path.
 
-On the 2,000-file dense synthetic repo (`39.6 MiB` / `41.5 MB`, ~20.7 KB/file), plural stemming matches `retries` across 1,001 files and exercises the full radix-indexed link graph: `wherein` finished in `43.4 ms` ASK / `43.8 ms` `--agent` (`15.3 MiB` peak RSS) on macOS and `35.8 ms` ASK / `37.2 ms` `--agent` on Linux (Podman). Real-world repositories are less uniform than synthetic ones: expect ~70 to 190 ms and ~13.5 to 25 MiB peak RSS on large or markdown-heavy real repos up to 5,000 files.
+### Native Linux cold CLI results
 
-In multi-turn sessions (with zero disk writes and bit-for-bit identical output to the cold CLI):
+The default configuration was used with two warm-up processes followed by 15 timed runs for each `wherein` command. Timings are in milliseconds, with a new process for each query and files warm in the OS page cache.
+
+| Fixture | ASK best / median | Agent best / median | Peak RSS | `rg -i -c` best / median |
+|---|---:|---:|---:|---:|
+| `synth-5k` | 56.55 / 59.96 | 47.62 / 52.63 | 10.1 MiB | 18.1 / 24.8 |
+| `synth-2k-dense` | 71.45 / 78.30 | 59.49 / 70.42 | 14.4 MiB | 23.9 / 27.6 |
+
+On the 2,000-file dense synthetic repo (`39.6 MiB` / `41.5 MB`, ~20.7 KB/file), plural stemming matches `retries` across 1,001 files and exercises the full radix-indexed link graph: `wherein` finished in `43.4 ms` ASK / `43.8 ms` `--agent` (`15.3 MiB` peak RSS) on macOS and `71.45 ms` ASK / `59.49 ms` `--agent` on native Linux. Real-world repositories are less uniform than synthetic ones: expect ~70 to 190 ms and ~13.5 to 25 MiB peak RSS on large or markdown-heavy real repos up to 5,000 files.
+
+### Repeated queries on macOS
+
+These measurements use an Apple M4 Max, the default configuration and the best of 15 runs.
+The foreground stdio process uses an inline `kqueue` watcher. The Rust `Workspace` checks
+file metadata on each call. Both keep the index in memory. Index RAM and peak process RSS
+measure different things.
+
+| Stdio fixture | Cold | Warm | Cold peak RSS | Index RAM |
+|---|---:|---:|---:|---:|
+| ripgrep (228 files) | 7.9 ms | 0.26 ms | 6.8 MiB | 1.3 MiB |
+| synth-2k-dense | 26.7 ms | 0.19 ms | 10.4 MiB | 27.5 MiB |
+| synth-5k | 47.1 ms | 0.14 ms | 10.5 MiB | 13.8 MiB |
+| vercel/next.js (35,526 files) | 1,229 ms | 3.05 ms | 66.6 MiB | 36.8 MiB |
+| synth-50k | 1,636 ms | 0.23 ms | 63.7 MiB | 75.2 MiB |
+
 - **In-process Rust `wherein::Workspace` (`examples/bench_workspace.rs`, stat-validated on every turn):** on Apple M4 Max, `synth-5k` drops from `42.5 ms` cold to `6.9 ms` (Q1) / `7.6 ms` (Q2, `5.2 ms` with `Files::Listed`, `12.8 MiB` index RAM); `synth-2k-dense` drops from `26.4 ms` cold to `5.8 ms` (Q1) / `6.6 ms` (Q2, `4.4 ms` with `Files::Listed`, `27.1 MiB` index RAM).
-- **Foreground `wherein serve --stdio` (inline `kqueue` watcher on Apple M4 Max, default config, best of 15):** warm queries finish in `0.14 ms` on `synth-5k` (`13.8 MiB` RAM), `0.19 ms` on `synth-2k-dense` (`27.5 MiB` RAM), `3.05 ms` on `vercel/next.js` (35,526 files, `36.8 MiB` RAM vs `1,229 ms` cold), and `0.23 ms` on `synth-50k` (50,000 files, `75.2 MiB` RAM vs `1,636 ms` cold).
+- On ripgrep, `Workspace` with `Files::Listed` took 4.0 ms cold and 1.5 ms warm (1.2 MiB index RAM).
 
 **Takeaway at 5,000 files:**
 - Whole-repo packers (`repomix`, `gitingest`, `files-to-prompt`) are not built to answer a question over a 5,000-file codebase without manual path filters; they emit 8.3M to 12.5M tokens.
-- `probe` shone in output precision on this benchmark: it located the exact 4-line AST function in `127 tokens` (`290 ms` on macOS, `768 ms` on Linux).
+- `probe` shone in output precision on this benchmark: it located the exact 4-line AST function in `127 tokens` (`290 ms` on macOS).
 - `ripgrep` was fastest when you already know the exact regex to search for, and has no file-count cap.
-- `wherein` ran in `28.5 ms` cold-process on Linux (`47.1 ms` on Apple M4 Max / `54.4 ms` on Apple M1 Pro) while returning a budgeted map, ranked starting points, and redacted excerpts, and drops to sub-millisecond warm latency in `serve --stdio` sessions.
+- `wherein` ran in `56.55 ms` cold-process on Linux (`47.1 ms` on Apple M4 Max / `54.4 ms` on Apple M1 Pro) while returning a budgeted map, ranked starting points, and redacted excerpts, and drops to sub-millisecond warm latency in `serve --stdio` sessions.
 
 ---
 
 ## 4. Safety on an untrusted repository
 
-Agents regularly run against third-party pull requests, unfamiliar repositories, or folders with developer misconfigurations. We built a small Git repository containing six common hazards (verified on both macOS and Linux in Podman):
+Agents regularly run against third-party pull requests, unfamiliar repositories, or folders with developer misconfigurations. We built a small Git repository containing six common hazards (verified on macOS and in a Linux Podman container):
 
 1. **Named pipe (`mkfifo src/trap_pipe.rs`)** that blocks forever if opened normally (tested with a 6-second timeout).
 2. **Tracked `.env` file** (`STRIPE_KEY=sk_live_TESTFAKE...`) accidentally committed without `.gitignore`.
@@ -217,7 +261,7 @@ Comparing `wherein --agent` against interactive coding agents (such as Claude Co
 | Packing an entire small repo (or remote GitHub URL) into one prompt with token counts and tree-sitter compression | **`repomix`** |
 | Quick whole-repo prompt digest from a GitHub URL in Python | **`gitingest`** |
 | Piping a custom list of files into XML or Markdown blocks | **`files-to-prompt`** |
-| Fast (`28.5 ms` Linux / `54.4 ms` macOS / `107.1 ms` Windows CI on 5k synthetic files; `6 to 18 ms` on real 40-to-460-file repos; `7.4 to 26.5 ms` warm via `Workspace`), zero-index, question-ranked budgeted context or agent starting points with built-in credential/symlink/redaction safety and a safe Rust library (`#![forbid(unsafe_code)]`) | **`wherein`** |
+| Fast (`56.55 ms` Linux / `54.4 ms` macOS / `107.1 ms` Windows CI on 5k synthetic files; `6 to 18 ms` on real 40-to-460-file repos; `7.4 to 26.5 ms` warm via `Workspace`), zero-index, question-ranked budgeted context or agent starting points with built-in credential/symlink/redaction safety and a safe Rust library (`#![forbid(unsafe_code)]`) | **`wherein`** |
 
 ---
 
@@ -234,7 +278,7 @@ Measured via the reproducible **Windows benchmark** workflow ([`.github/workflow
 | `wherein` self-repo | 45 | `19.7 ms` (med `20.0`) | `11.7 ms` (med `12.1`) | n/a | n/a | n/a |
 | `BurntSushi/ripgrep` `v14.1.1` (real repo) | 203 | `19.9 ms` (med `20.6`) | `19.1 ms` (med `19.4`) | `6.2 MiB` | n/a | `38.5 ms` |
 
-- **Output determinism:** Self-repo and synthetic output byte counts on Windows (`11,669` / `3,383` / `232` B on the 45-file repo; `9,693` / `2,873` B on `synth-5k`) matched macOS and Linux byte for byte.
+- **Synthetic output sizes:** Windows, macOS and native Linux produced the same byte counts on `synth-5k` (9,693 bytes ASK and 2,873 bytes with `--agent`).
 - **Zero-spawn probe payoff on Windows:** On `BurntSushi/ripgrep` (203 files), the full `wherein` run (`19.9 ms` ASK, `18.4 ms` `--list 5`) finished nearly 2x faster than spawning `git ls-files --others` by itself (`38.5 ms`), because the native directory probe verified no untracked files were present without spawning `git.exe`.
 - **Multi-turn `Workspace` (`bench_workspace.exe`, `identical: true` on both):**
   - `synth-5k`: `98.3 ms` cold in-process -> `19.9 ms` warm (`Files::Git`, Q1) and `26.5 ms` warm (`Files::Git`, Q2; `23.1 ms` with `Files::Listed`).

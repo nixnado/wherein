@@ -43,8 +43,38 @@ const LOCATION_SETTINGS: &[&str] = &[
     "GIT_DISCOVERY_ACROSS_FILESYSTEM",
     "GIT_CONFIG",
     "GIT_CONFIG_PARAMETERS",
-    "GIT_CONFIG_COUNT",
 ];
+
+/// Editors often inject HTTP and credential settings for remote access.
+/// These cannot change the local index or ignore rules. Defer to Git for
+/// any other section, malformed environment or unusually long list.
+fn config_requires_git() -> bool {
+    let count = match env::var("GIT_CONFIG_COUNT") {
+        Err(env::VarError::NotPresent) => return false,
+        Ok(count) => count,
+        Err(_) => return true,
+    };
+    let Ok(count @ 0..=64) = count.parse::<usize>() else {
+        return true;
+    };
+    (0..count).any(|i| {
+        let Ok(key) = env::var(format!("GIT_CONFIG_KEY_{i}")) else {
+            return true;
+        };
+        !remote_only_key(&key) || env::var_os(format!("GIT_CONFIG_VALUE_{i}")).is_none()
+    })
+}
+
+fn remote_only_key(key: &str) -> bool {
+    let Some((section, rest)) = key.split_once('.') else {
+        return false;
+    };
+    let name = rest.rsplit('.').next().unwrap_or_default();
+    matches!(section, "http" | "credential")
+        && name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !key.contains(['\r', '\n'])
+}
 
 /// The `git` program to run.
 ///
@@ -160,6 +190,8 @@ enum Untracked {
     Empty,
     /// A background `git ls-files --others --exclude-standard` process is running.
     Git(Child),
+    /// Already collected by the tagged Git fallback.
+    Collected(Vec<String>),
 }
 
 /// A listing of a project's files under way: the tracked files are known, and untracked files are
@@ -176,15 +208,42 @@ impl Listing {
         Self::start_inner(root, false)
     }
 
-    /// Same as [`Self::start`] when `root` is already canonical, saving a `canonicalize` call.
-    pub fn start_canonical(root: &Path) -> Result<Option<Self>, Error> {
-        Self::start_inner(root, true)
+    /// Preserve tracked status even when Git must supply the entire listing.
+    pub fn start_canonical(root: &Path) -> Result<Self, Error> {
+        if let Some(listing) = Self::start_inner(root, true)? {
+            return Ok(listing);
+        }
+
+        // Only untracked paths are subject to the extra build-directory exclusions.
+        let entries = listed(ls_files(
+            root,
+            &["-t", "--cached", "--others", "--exclude-standard"],
+        )?)?;
+        let mut tracked = Vec::new();
+        let mut others = Vec::new();
+        for mut entry in entries {
+            let Some((tag, _)) = entry.split_once(' ') else {
+                return Err(Error::NotARepository);
+            };
+            let paths = if tag == "?" {
+                &mut others
+            } else {
+                &mut tracked
+            };
+            entry.drain(..tag.len() + 1);
+            paths.push(entry);
+        }
+        Ok(Self {
+            tracked,
+            untracked: Untracked::Collected(others),
+        })
     }
 
     fn start_inner(root: &Path, is_canonical: bool) -> Result<Option<Self>, Error> {
         if LOCATION_SETTINGS
             .iter()
             .any(|setting| env::var_os(setting).is_some())
+            || config_requires_git()
         {
             return Ok(None);
         }
@@ -217,6 +276,7 @@ impl Listing {
         match self.untracked {
             Untracked::Empty => Ok(Vec::new()),
             Untracked::Git(child) => listed(child),
+            Untracked::Collected(paths) => Ok(paths),
         }
     }
 }
@@ -855,6 +915,29 @@ mod tests {
     use std::ffi::OsStr;
 
     use super::*;
+
+    #[test]
+    fn only_remote_config_sections_can_skip_the_git_fallback() {
+        for key in [
+            "http.followRedirects",
+            "credential.https://example.org/git/.helper",
+        ] {
+            assert!(remote_only_key(key), "{key}");
+        }
+        for key in [
+            "core.excludesFile",
+            "core.worktree",
+            "include.path",
+            "extensions.objectFormat",
+            "httpx.proxy",
+            "credential",
+            "http.",
+            "http.bad key",
+            "credential.\n.helper",
+        ] {
+            assert!(!remote_only_key(key), "{key:?}");
+        }
+    }
 
     fn git(root: &Path, arguments: &[&str]) -> Vec<u8> {
         let output = Command::new("git")

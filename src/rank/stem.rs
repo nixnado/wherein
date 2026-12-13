@@ -300,6 +300,12 @@ pub(crate) fn each_raw_bytes<'a>(token: &'a [u8], mut each: impl FnMut(&'a [u8])
 /// Any other byte, including every byte of a non-ASCII character, separates them.
 #[inline]
 pub(crate) fn tokens_bytes(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    token_ranges(bytes).map(|(start, end)| &bytes[start..end])
+}
+
+/// Scalar scanner for short inputs such as individual source lines.
+#[inline]
+pub(super) fn token_ranges(bytes: &[u8]) -> impl Iterator<Item = (usize, usize)> {
     let mut at = 0;
     std::iter::from_fn(move || {
         while at < bytes.len() && IDENT_CLASS[usize::from(bytes[at])] < 2 {
@@ -313,7 +319,7 @@ pub(crate) fn tokens_bytes(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
         while at < bytes.len() && IDENT_CLASS[usize::from(bytes[at])] != 0 {
             at += 1;
         }
-        Some(&bytes[start..at])
+        Some((start, at))
     })
 }
 

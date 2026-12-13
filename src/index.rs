@@ -10,7 +10,7 @@ use crate::{
     Config, Error, Files,
     definitions::each_definition_bytes,
     files::{MAX_LISTED, project_files_with_config_counted, select_bounded},
-    git::{self, Listing},
+    git::Listing,
     rank,
     read::{ReadBudget, ReadOutcome, RootDir, parallel_filter_map_io},
 };
@@ -52,15 +52,7 @@ pub(crate) fn load_with_config(
             let (query, sources) = load_listed(root, &listed, question);
             return Ok((query, sources, omitted));
         }
-        Files::Git => match Listing::start_canonical(root)? {
-            Some(listing) => listing,
-            None => {
-                let (listed, omitted) =
-                    project_files_with_config_counted(git::every_file(root)?, config, false);
-                let (query, sources) = load_listed(root, &listed, question);
-                return Ok((query, sources, omitted));
-            }
-        },
+        Files::Git => Listing::start_canonical(root)?,
     };
     let (tracked, tracked_omitted) =
         project_files_with_config_counted(std::mem::take(&mut listing.tracked), config, false);
