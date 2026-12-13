@@ -16,7 +16,7 @@ blindly.
 It is packaged as both a standalone CLI (`wherein`) and a Rust library with no `unsafe` code, so
 it drops into an agent harness, an editor workflow or a shell pipeline. The test suite runs in CI on
 Linux, macOS, and Windows (`ubuntu-latest`, `macos-latest`, `windows-latest`), and the benchmarks
-below are measured on macOS, Linux (aarch64 via Podman), and Windows (`windows-latest` CI).
+below are measured on macOS, native Linux (x86-64), and Windows (`windows-latest` CI).
 
 ## Safety and honesty first
 
@@ -25,10 +25,13 @@ below are measured on macOS, Linux (aarch64 via Podman), and Windows (`windows-l
   `gh/hosts.yml`, `.m2`, `.terraformrc`, `.dev.vars`), keychains, `.tfvars`, `*.tfstate*`,
   service-account JSON like `*-sa.json` and `*adminsdk*.json`, token stores like `token.json`, and
   more), lock files, test snapshots (`.snap`), minified/compiled artifacts, and
-  common build/dependency folders (`node_modules`, `target`, `.venv`, `dist`, `__pycache__`,
-  `.next`, `.gradle`, etc.) are never read or listed, even if `.gitignore` misses them.
-- **Confined file reading**: Only regular files inside the project root are opened: never symlinks
-  or junctions, and never devices or pipes. On Unix (macOS and Linux), parent folders are walked
+  generated folders such as `node_modules`, `.venv`, `__pycache__`, `.next` and `.gradle`
+  are excluded from context even if `.gitignore` misses them. In Git mode, `target`, `dist`,
+  `coverage` and `venv` exclude untracked files while allowing tracked source such as
+  `tests/target/fmt_case.rs`. Recognized build subtrees such as `target/debug` stay excluded.
+- **Confined file reading**: Only regular files inside the project root supply file content.
+  On Unix (macOS and Linux), the reader opens each candidate with `O_NOFOLLOW | O_NONBLOCK`
+  and checks the descriptor with `fstat` before reading. It walks parent folders
   step-by-step via `openat(O_DIRECTORY | O_NOFOLLOW)` so a folder swapped for a symlink cannot lead
   outside the project. On Windows, parent directory reparse points are checked before opening the
   file (best-effort without Unix `openat` directory handles, so a concurrent directory swap race is
@@ -195,9 +198,11 @@ and Rust library guide (options, JSON schemas, exit codes, custom budgets, `focu
 3. **Tokenizing and scoring**: Query words are normalized and split into identifier terms
    (`tax_cents` → `tax_cent`, `tax`, `cent`; `read-only` → `read_only`) with URLs, stop words, and
    project extensions stripped. Files are scored on four signals: being named in the prompt, path
-   and definition matches weighted by rarity, and full-text BM25. A single pass over raw file bytes
+   and definition matches weighted by rarity, and full-text BM25. The raw byte scanner
    uses 3-byte prefix bitmasks and an L1-resident generation-stamped deduplication table to count
-   query term frequencies and collect identifier fingerprints.
+   query term frequencies and collect identifier fingerprints. For repetitive files, cold queries
+   reuse counts for byte-identical lines within the same file. Every occurrence still contributes
+   to ranking.
 4. **Active-set link propagation**: Files that define or reference rare names used by matching
    files receive a bounded neighbor boost computed strictly over the active matching set. Only
    files with direct evidence of their own are ever attached as file contents.
@@ -223,6 +228,15 @@ links files, ranks them, redacts secrets, and builds budgeted output.
 |---|---:|---:|---:|---:|---:|---:|
 | Synthetic, ~9.8 KB of code a file | 5,000 | 46.9 MiB (49.2 MB) | 54.4 ms | 54.0 ms | 9.9 MiB | 47.1 ms |
 | Synthetic, ~20.7 KB of dense code a file | 2,000 | 39.6 MiB (41.5 MB) | 43.4 ms | 43.8 ms | 15.3 MiB | 28.7 ms |
+
+**Native Linux x86-64** on an Intel Core i5-10210U laptop (4 cores, 8 threads),
+`rustc 1.98.0`, default configuration, warm OS page cache. Each cell with two timings
+shows the best and median of 15 cold CLI runs in milliseconds.
+
+| Project | ASK best / median | Agent best / median | Peak RSS | `rg -i -c` best / median |
+|---|---:|---:|---:|---:|
+| `synth-5k` | 56.55 / 59.96 | 47.62 / 52.63 | 10.1 MiB | 18.1 / 24.8 |
+| `synth-2k-dense` | 71.45 / 78.30 | 59.49 / 70.42 | 14.4 MiB | 23.9 / 27.6 |
 
 The synthetic repository generator and benchmark runner are in the repository at
 [`scripts/bench.py`](https://github.com/nixnado/wherein/blob/main/scripts/bench.py)
@@ -252,14 +266,13 @@ identical output to the stateless cold CLI):
   - **macOS (Apple M4 Max):** `ripgrep` `4.0 ms` cold -> `1.5 ms` warm (`Files::Listed`, `1.2 MiB`);
     `synth-5k` `42.5 ms` cold -> `6.9 ms` Q1 / `7.6 ms` Q2 (`Files::Git`; `5.2 ms` `Files::Listed`, `12.8 MiB`);
     `synth-2k-dense` `26.4 ms` cold -> `5.8 ms` Q1 / `6.6 ms` Q2 (`Files::Git`; `4.4 ms` `Files::Listed`, `27.1 MiB`).
-  - **Linux (aarch64 in Podman, baseline `rustc 1.98.1`):** cold CLI finishes `synth-5k` in `28.5 ms` ASK
-    (`28.2 ms` `--agent`) and `synth-2k-dense` in `35.8 ms` ASK (`37.2 ms` `--agent`), and this
-    repo (45-file baseline) in `2.6 ms` with `--agent` (`6.6 ms` in ASK mode).
-  - **Windows (`windows-latest` GitHub Actions runner, baseline best of 15 via `Windows benchmark` workflow):**
-    cold CLI finishes `synth-5k` in `107.1 ms` ASK (`106.5 ms` `--agent`, `9.5 MiB` peak RSS, vs
-    `102.0 ms` for `rg -i -c`), `synth-2k-dense` in `95.4 ms` ASK (`95.6 ms` `--agent`, `15.1 MiB`
-    peak RSS, vs `87.8 ms` for `rg -i -c`), and `BurntSushi/ripgrep` v14.1.1 (203 files) in `19.9 ms`
-    ASK (`19.1 ms` `--agent`, `6.2 MiB` peak RSS; `git ls-files --others` alone took `38.5 ms`).
+
+**Windows cold CLI** (`windows-latest` GitHub Actions runner, best of 15 via the `Windows benchmark` workflow)
+
+The CLI finishes `synth-5k` in `107.1 ms` ASK (`106.5 ms` `--agent`, `9.5 MiB` peak RSS, vs
+`102.0 ms` for `rg -i -c`), `synth-2k-dense` in `95.4 ms` ASK (`95.6 ms` `--agent`, `15.1 MiB`
+peak RSS, vs `87.8 ms` for `rg -i -c`), and `BurntSushi/ripgrep` v14.1.1 (203 files) in `19.9 ms`
+ASK (`19.1 ms` `--agent`, `6.2 MiB` peak RSS; `git ls-files --others` alone took `38.5 ms`).
 
 ## How it compares and where it fits
 

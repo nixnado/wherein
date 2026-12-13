@@ -13,12 +13,12 @@ Usage:
   python3 scripts/bench.py --self-repo .    # also benchmark Q1 on the current wherein repository
   python3 scripts/bench.py --generate-only  # only generate the synthetic repositories
 
-Linux (Podman) reproduction:
-  podman run --rm -v "$(pwd):/src:ro" docker.io/library/rust:1.98-trixie bash -euo pipefail -c '
-    cp -r /src /tmp/wherein && cd /tmp/wherein
-    cargo build --release --locked
-    python3 scripts/bench.py --runs 15 --self-repo .
-  '
+Native Linux performance baseline (default configuration, warm OS page cache):
+  cargo build --release --locked
+  python3 scripts/bench.py --runs 15 --with-stdio
+
+Report both best and median with host and toolchain details. See AGENTS.md for
+general Linux testing with Podman from macOS or Windows.
 """
 
 import argparse
