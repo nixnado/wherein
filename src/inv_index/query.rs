@@ -12,8 +12,8 @@ use crate::{
     context::{self, RankedItem},
     rank::{
         self, B, CONTENT_EVIDENCE, CONTENT_WEIGHT, DEFINITION_MATCH, EXACT_DEFINITION,
-        FIELD_EVIDENCE, FOCUS_BOOST, K1, MAX_TERMS, NAMED, NAMED_BY_FILE_NAME, PATH_MATCH, Query,
-        Reason, Scratch, hits, in_focus, is_doc_path, is_noisy_test_def_name, mentions,
+        FIELD_EVIDENCE, FOCUS_BOOST, Intent, K1, MAX_TERMS, NAMED, NAMED_BY_FILE_NAME, PATH_MATCH,
+        Query, Reason, Scratch, hits, in_focus, is_doc_path, is_noisy_test_def_name, mentions,
     },
 };
 
@@ -43,6 +43,7 @@ impl InvertedIndex {
         scratch: &mut QueryScratch,
     ) -> (Query, Vec<ScoredDoc>, usize) {
         let query = Query::new(question, extensions);
+        let intent = Intent::of(&query.lower);
         let base = &self.base;
         let has_config_filters = config.has_path_filters();
 
@@ -396,6 +397,7 @@ impl InvertedIndex {
             if !focus.is_empty() && in_focus(base.path(doc_id), focus) {
                 score += FOCUS_BOOST;
             }
+            score = intent.adjust(base.path(doc_id), score);
             if score > 0.0 {
                 active_base.push((doc_id, score, cand_idx as u32));
             }
@@ -489,6 +491,7 @@ impl InvertedIndex {
             if !focus.is_empty() && in_focus(&entry.path, focus) {
                 score += FOCUS_BOOST;
             }
+            score = intent.adjust(&entry.path, score);
             delta_direct[di] = score;
             delta_reason[di] = best.map(|(_, r)| r);
             if score > 0.0 {
@@ -1038,7 +1041,7 @@ impl InvertedIndex {
         let reasons_target = if budget.attached == 0 {
             (5, false)
         } else {
-            (budget.attached, true)
+            (budget.attached + context::NEAR_TIE_EXTRA, true)
         };
         let (asked, scored, visible_count) = self.query_ranked(
             question,

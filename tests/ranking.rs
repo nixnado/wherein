@@ -361,8 +361,12 @@ fn omitted_line_numbers_stay_exact_after_multiline_private_key_redaction() {
     // Every shown line must immediately follow its exact original omitted-line marker (no -21 drift
     // from the collapsed 22-line private key on lines 11..=31).
     assert!(
-        text.contains("[... lines 7-230 not shown ...]\nfn filler_231()"),
+        text.contains("[... lines 7-230 not shown ...]\n[lines 231-"),
         "expected exact original omitted line range 7-230 right before filler_231, got:\n{text}"
+    );
+    assert!(
+        text.contains("]\nfn filler_231()"),
+        "expected filler_231 immediately after [lines ...] label, got:\n{text}"
     );
 
     // Also test with < MAX_DEFINITIONS so definition-block alignment is verified too:
@@ -399,8 +403,12 @@ fn omitted_line_numbers_stay_exact_after_multiline_private_key_redaction() {
     let text2 = sel2.text();
     assert!(!text2.contains("BBBB_SECRET_LINE_01"), "{text2}");
     assert!(
-        text2.contains("[... lines 7-120 not shown ...]\npub fn round_refund_cents"),
+        text2.contains("[... lines 7-120 not shown ...]\n[lines 121-"),
         "expected exact definition-aligned range 7-120 before line 121, got:\n{text2}"
+    );
+    assert!(
+        text2.contains("]\npub fn round_refund_cents"),
+        "expected round_refund_cents immediately after [lines ...] label, got:\n{text2}"
     );
     assert!(
         text2.contains("[... lines 124-160 not shown ...]"),

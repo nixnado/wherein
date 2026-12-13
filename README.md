@@ -49,8 +49,9 @@ below are measured on macOS, Linux (aarch64 via Podman), and Windows (`windows-l
   text so file contents cannot close their own block.
 - **Explainable and grounded**: Every suggested file carries the reason it was selected
   (e.g. `defines round_refund_cents`, `its path matches "refund"`, `mentions "backoff"`). Partial
-  files mark omitted spans with their exact line numbers (`[... lines 7-140 not shown ...]`) so a
-  model can still cite real lines. Default (`ASK`) mode also keeps the project map and attached
+  files mark omitted spans with their exact line numbers (`[... lines 7-140 not shown ...]`) and
+  label each shown span with its line range (`[lines 141-180]`), so a model can cite real lines
+  without extra tool calls. Default (`ASK`) mode also keeps the project map and attached
   files in stable path order so LLM prompt-prefix caches hit across turns.
 - **Always fresh, local only**: `wherein` keeps no index on disk, makes no network requests, and
   reads live saved files on every run (including uncommitted edits and unignored untracked files).
@@ -197,10 +198,48 @@ and Rust library guide (options, JSON schemas, exit codes, custom budgets, `focu
    project extensions stripped. Files are scored on four signals: being named in the prompt, path
    and definition matches weighted by rarity, and full-text BM25. A single pass over raw file bytes
    uses 3-byte prefix bitmasks and an L1-resident generation-stamped deduplication table to count
-   query term frequencies and collect identifier fingerprints.
+   query term frequencies and collect identifier fingerprints. Two intent-driven adjustments then
+   apply: test files score ×0.7 when the question is not about tests (so they stop crowding out
+   the production code they cover), and when the question asks where something comes from, files
+   whose names start with a read verb (`Get*`, `Find*`, `Select*`, `Fetch*`, `List*`, `Load*`)
+   get +15 — the same magnitude as the focus-path boost. Both adjustments are applied identically
+   by both the cold scan path and the cached inverted-index path, so they cannot drift apart.
 4. **Active-set link propagation**: Files that define or reference rare names used by matching
    files receive a bounded neighbor boost computed strictly over the active matching set. Only
    files with direct evidence of their own are ever attached as file contents.
+
+## Retrieval benchmark
+
+A retrieval benchmark compared `wherein` against a grep/glob/read baseline on 25 questions across
+three repositories the tool was not tuned on. Each question ran in a fresh agent session (model
+`claude-sonnet-4-6`, effort low, 25-turn limit). Results below are paired means.
+
+| Metric | wherein | grep only |
+|---|---:|---:|
+| Answer score | **0.94** | 0.82 |
+| Unanswered (hit turn limit) | **0** | 3 |
+| Tool calls | **5.5** | 8.5 (−35%) |
+| Input tokens | **270k** | 353k (−23%) |
+| Wall time | **62 s** | 72 s (−14%) |
+
+On one additional repository (nine questions), `wherein` used 58% fewer tool calls and 42% fewer
+input tokens versus CoCo's built-in semantic search (`tgrep`).
+
+A separate benchmark on a fourth repository exposed four concrete retrieval failures that drove
+the scoring changes in this release:
+
+| Failure | Root cause | Fix |
+|---|---|---|
+| A "where does X come from?" question returned write-path files instead of the query that serves the data | Scoring had no concept of read vs. write path; the serving query ranked far below write-side code | Read-path boost: +15 to files whose names start with a read verb on provenance questions |
+| A test file ranked #2 on every query and displaced production code | Test files repeat the names of the code they cover, so they match question terms well | Test-file weight: ×0.7 on test files when the question is not about tests |
+| The correct file scored only 3 points below #2 but was not attached | Hard cutoff at exactly 3 files regardless of score gaps | Near-tie attach: up to 2 extra files if they score within 90% of the third |
+| Agents made 2–4 extra `grep`/`sed` calls only to find line numbers to cite | Partial excerpts showed content but not the line numbers of what was shown | Line-number labels: each shown span now opens with `[lines N-M]` |
+
+The read-path boost moved the correct serving query from rank #19 to #4. A control question that
+was not a provenance question ranked identically to before. Warm-query time was 107 ms after vs
+117 ms before — within noise.
+
+The benchmark method, caveats, and per-repository numbers are in `bench/REPORT.md`.
 
 ## Performance
 
