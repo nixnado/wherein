@@ -392,7 +392,7 @@ let selection = wherein::gather_focused(
 )?;
 ```
 
-Files inside `focus` and files linked to them by shared definitions are prioritized. `Workspace::gather_focused` and `Workspace::rank_focused` provide the same behavior with caching.
+Files inside `focus` and files linked to them by shared definitions are prioritized. `Workspace::gather_focused` and `Workspace::rank_focused` provide the same behavior with caching. In large monorepos where multiple packages share similar filenames or symbols, use `focus` (in the library or `serve --stdio`) to prefer a target package while keeping cross-package siblings visible, or pass `-C packages/<name>` on the CLI to scope directly to one package while still reading the root `.git/index` (see [docs/COMPARISON.md](COMPARISON.md) for measured monorepo results).
 
 ### 4. Supplying your own file list (`Files::Listed`)
 
