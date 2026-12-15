@@ -242,7 +242,37 @@ Synthetic benchmarks test throughput, not real repository layouts. To check how 
 - **Strong on specific code and vertical-slice queries:** Even for frameworks without dedicated line scanners (`.astro` in Repo A, `.vue` in Repo D), path matching and full-text BM25 paired with TypeScript/Python/SQL definitions surfaced the right implementation files in one pass.
 - **Docs and `AGENTS.md` compete on broad conceptual queries:** Every repository above included `AGENTS.md` / `CLAUDE.md` and/or long prose docs. On Repos B, D, and E (just as on `wherein`'s own repo in Section 1), broad natural-language questions that match prose vocabulary caused large Markdown files (`README.md`, `AGENTS.md`, PRDs, deployment guides) to take top slots ahead of source files. Harnesses that want code-only seeds can pass `--config` with `ignore_paths = ["docs/", "specs/", "*.md"]` (or keep docs enabled when architecture context is desired).
 
-### B. Where `wherein` fits in an agentic workflow
+### B. Simulated multi-package monorepo (5,000 files, 10 identical-layout packages)
+
+To measure how `wherein` behaves in a monorepo where multiple packages share the same directory layout and generic symbol names, we generated a temporary 5,000-file Git monorepo (`14.1 MiB`, `~3.68M` raw tokens; deleted after measuring) with 10 packages under `packages/` (`auth`, `billing`, `checkout`, `inventory`, `notifications`, `orders`, `payments`, `search`, `shipping`, `users`), each containing ~480 files with identical boilerplate filenames (`handler.rs`, `service.rs`, `model.rs`, `client.rs`, `config.rs`, `utils.rs`, `error.rs`, `routes.rs`) and shared generic symbols (`handle_request`, `ServiceConfig`, `AppError`, `validate_input`, `process_event`), plus 196 shared library and RFC doc files. To test true ambiguity, both `packages/billing/src/handler.rs` and `packages/orders/src/handler.rs` defined `apply_discount` and `handle_webhook`.
+
+Measured on macOS (Apple M1 Pro, `wherein 0.2.1`, default config, warm OS page cache, best and median of 15 runs):
+
+| Query | Scope | Top-5 hit | First target rank | Top seeds returned (`--agent`) |
+|---|---|---:|---:|---|
+| **Q1** Unique domain symbol (`refunds rounded`, `idempotency`) | Repo root | 1/1 | `#1` | `packages/billing/src/refund.rs` (only 1 seed; zero noise) |
+| **Q2** Package named + generic filename (`shipping handler`, `carrier payloads`) | Repo root | 1/2 | `#1` | `packages/shipping/src/handler.rs`, `packages/billing/src/handler.rs`, `packages/orders/src/handler.rs` |
+| **Q3** Cross-package symbol link (`rotate_refresh_token` caller) | Repo root | 2/2 | `#1` | `packages/auth/src/session.rs`, `packages/checkout/src/service.rs`, `packages/auth/src/service.rs` |
+| **Q4a** Ambiguous symbol shared by 2 packages (`apply_discount`, `webhook handler`) | Repo root (unscoped) | 2/2 | `#1` | `packages/billing/src/handler.rs`, `packages/orders/src/handler.rs`, `packages/auth/src/handler.rs` |
+| **Q4b** Same ambiguous query | `-C packages/orders` | 1/1 | `#1` | `src/handler.rs`, `tests/integration.rs` |
+| **Q4c** Same ambiguous query | `serve --stdio` + `focus: ["packages/orders"]` | 1/1 | `#1` | `packages/orders/src/handler.rs`, `packages/billing/src/handler.rs`, `packages/orders/tests/integration.rs` |
+| **Q5** Multi-line panic stack trace (`retry.rs`, `exponential_backoff_ms`, `finalize_checkout_session`) | Repo root | 2/2 | `#1` | `packages/checkout/src/service.rs`, `packages/payments/src/retry.rs`, `packages/checkout/src/client.rs` |
+
+| Mode (5,000-file monorepo, Apple M1 Pro) | Best | Median | Output size (~tokens) | Peak RSS |
+|---|---:|---:|---:|---:|
+| Cold CLI `ASK` (repo root, 5,000 files) | `76.0 ms` | `78.2 ms` | `4,914 B` (`~1,228 tok`) | `8.3 MiB` |
+| Cold CLI `--agent` (repo root, 5,000 files) | `74.7 ms` | `80.5 ms` | `2,478 B` (`~619 tok`) | `8.5 MiB` |
+| Cold CLI `--list 5` (repo root, 5,000 files) | `71.4 ms` | `74.4 ms` | `70 B` (`~17 tok`) | n/a |
+| Cold CLI `--agent` (`-C packages/orders`, 480 files) | `13.7 ms` | `15.1 ms` | `2,489 B` (`~622 tok`) | `6.1 MiB` |
+| `serve --stdio` (`kqueue`, 5,000 files, unscoped) | `0.20 ms` | `0.23 ms` | `2,478 B` (`~619 tok`) | build `210.8 ms` |
+| `serve --stdio` (`kqueue`, 5,000 files, `focus: ["packages/orders"]`) | `0.91 ms` | `0.97 ms` | `3,840 B` (`~960 tok`) | warm |
+
+**Honest takeaways from the monorepo simulation:**
+- **Rarity weighting handles identical layouts well (7/7 Top-1, 10/11 target files in top 5):** Unique symbols (Q1), cross-package callers (Q3), and stack traces (Q5) ranked the right package first with `~619 tokens` (`~5,950x` smaller than the `3.68M`-token repo).
+- **Honest miss on Q2:** `packages/shipping/src/handler.rs` ranked `#1`, but the helper it called (`packages/shipping/src/carrier.rs`) missed the top 5 because generic `handler.rs` files from other packages matched common words (`handler`, `validate`, `payload`) directly.
+- **Scoping resolves ambiguity cleanly:** When two packages define the exact same symbols (Q4a), unscoped ranking surfaces both (`billing` and `orders`) at `#1` and `#2`. Passing `-C packages/orders` (Q4b) scopes directly to that package while still reading the root `.git/index` and cuts cold latency `5.5x` (`74.7 ms` to `13.7 ms`); passing `focus: ["packages/orders"]` in `serve --stdio` or `Workspace` (Q4c) puts `packages/orders/src/handler.rs` at `#1` in `0.91 ms` while keeping cross-package siblings visible.
+
+### C. Where `wherein` fits in an agentic workflow
 
 Comparing `wherein --agent` against interactive coding agents (such as Claude Code, Codex, or Cursor) highlights that they play complementary roles rather than competing for the same job:
 
@@ -252,7 +282,7 @@ Comparing `wherein --agent` against interactive coding agents (such as Claude Co
 - **Safety boundary for untrusted repositories:** Embedded as a Rust library (`wherein::Workspace` for sub-20 ms stat-validated warm turns) or called as a CLI subprocess, `wherein` enforces symlink/FIFO confinement, credential-file filtering, 34-rule in-place redaction, control/Unicode-Tag stripping, and fence widening before any repository bytes enter the prompt.
 - **What `wherein` does not replace:** Once an agent knows the exact symbol or pattern it wants, `ripgrep` (`rg`) is faster for exact regex search and has no file-count cap. When exact syntax-tree call graphs or type resolution are required, AST/LSP tools (`probe`, tree-sitter, language servers) are the right fit. And an interactive coding agent still reads the actual files directly before making edits: `wherein` narrows the search space quickly and safely; it does not replace reading the code.
 
-### C. When to choose which tool
+### D. When to choose which tool
 
 | If your workflow needs... | Best fit |
 |---|---|
