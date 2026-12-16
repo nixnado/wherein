@@ -809,6 +809,96 @@ mod tests {
         }
     }
 
+    #[test]
+    fn fuzz_scan_matches_direct_and_cache_across_random_and_repetitive_buffers() {
+        use super::{CacheScratch, Frequencies, Query, Scratch, scan, scan_for_cache, scan_tokens};
+
+        let mut state = 0x5EED_5CA4_9E37_79B9_u64;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let fragments: &[&[u8]] = &[
+            b"    refund_total(tax_cents, retryBackoff);\n",
+            b"    retry_status(tax_cents, refund_total);\n",
+            b"    let api = foo + bar + tax;\r\n",
+            b"    // \xff\xfe\x00 invalid utf8 with refund_total and Tax\n",
+            b"    CamelCaseToken snake_case_token _lead9 a12\n",
+            b"\n",
+            b"1234567890...___\t\r\n",
+            b"    short_3_tok(tax, pay, key, cfg);\n",
+        ];
+        let queries = [
+            Query::new("refund retry tax backoff", &Default::default()),
+            Query::new("camel snake pay key", &Default::default()),
+            Query::new("", &Default::default()),
+        ];
+        let mut scratch = Scratch::default();
+        let mut cache_scratch = CacheScratch::default();
+
+        for case in 0..48 {
+            let mut bytes = Vec::with_capacity(8192);
+            // Alternate between repetitive >4 KiB files (triggering `scan_lines`),
+            // mixed random-byte buffers, and short files.
+            if case % 3 == 0 {
+                let pool_len = 2 + (next_u64() as usize % (fragments.len() - 1));
+                let target_len = 4200 + (next_u64() as usize % 2048);
+                while bytes.len() < target_len {
+                    let frag = fragments[next_u64() as usize % pool_len];
+                    bytes.extend_from_slice(frag);
+                }
+                if case % 2 == 0 {
+                    // Drop trailing newline to test non-newline-terminated EOF.
+                    bytes.pop();
+                }
+            } else if case % 3 == 1 {
+                let len = next_u64() as usize % 5000;
+                bytes.resize_with(len, || next_u64() as u8);
+            } else {
+                // Deliberately craft equal-length lines that collide in `line_slot`.
+                for i in 0..220 {
+                    let line = match i % 4 {
+                        0 => b"    refund_alpha(tax, foo_001);\n",
+                        1 => b"    refund_bravo(tax, foo_002);\n",
+                        2 => b"    refund_alpha(tax, foo_001);\n",
+                        _ => b"    refund_charl(pay, foo_003);\n",
+                    };
+                    bytes.extend_from_slice(line);
+                }
+            }
+
+            let cached = scan_for_cache(&bytes, &mut cache_scratch);
+            for query in &queries {
+                let mut ref_scratch = Scratch::default();
+                let mut ref_freqs = Frequencies::zeros(query.terms.len());
+                let ref_len = scan_tokens(
+                    &bytes,
+                    identifier_ranges(&bytes),
+                    query,
+                    &mut ref_scratch,
+                    ref_freqs.as_mut_slice(),
+                );
+                let actual = scan(&bytes, query, &mut scratch);
+                let from_cache = cached.to_scan(query);
+                for result in [&actual, &from_cache] {
+                    assert_eq!(result.length, ref_len, "case={case}");
+                    assert_eq!(
+                        result.frequencies.as_slice(),
+                        ref_freqs.as_slice(),
+                        "case={case}"
+                    );
+                    assert_eq!(
+                        &*result.identifiers,
+                        ref_scratch.idents.as_slice(),
+                        "case={case}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Every byte value in every one of the 8 positions, next to bytes of every kind, is marked
     /// exactly as `IDENT_CLASS` marks it.
     #[test]
