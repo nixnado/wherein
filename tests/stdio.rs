@@ -925,3 +925,123 @@ fn stdio_session_external_gitdir_uses_stat_fallback_safely() {
     assert!(r2["stdout"].as_str().unwrap().contains("lib.rs"), "{r2}");
     session.finish();
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_stdio_inotify_atomic_replacement_fifo_and_git_fallback() {
+    use rustix::fs::{CWD, Mode, mkfifoat};
+
+    // 1. Atomic replacement (`write temp + rename`), in-place edit, and FIFO swap/recovery
+    //    under Linux inotify must stay fresh, never hang, and match cold output bit-for-bit.
+    let dir = project(&[
+        ("src/item.rs", "pub fn prior_item() -> u32 { 1 }\n"),
+        ("src/keep.rs", "pub fn keep_item() -> u32 { 2 }\n"),
+    ]);
+    let root = dir.path();
+    git(root, &["add", "."]);
+
+    let mut session = StdioSession::spawn(&[], &[("WHEREIN_TRACE", Path::new("1"))]);
+    let question = "item.rs prior_item fresh_item final_item recovered_item";
+    let ask = |s: &mut StdioSession| {
+        let resp = s.query(&json!({
+            "root": root.to_str().unwrap(),
+            "question": question,
+            "mode": "agent",
+        }));
+        assert_eq!(resp["ok"], json!(true), "{resp}");
+        resp
+    };
+
+    let r0 = ask(&mut session);
+    assert!(
+        r0["trace"].as_str().unwrap().contains("tier=inotify"),
+        "expected linux inotify watcher: {}",
+        r0["trace"]
+    );
+    assert_eq!(
+        r0["stdout"].as_str().unwrap(),
+        run_cold(root, &["--agent", question])
+    );
+
+    let item_path = root.join("src/item.rs");
+    let tmp_path = root.join("src/item.tmp");
+    fs::write(&tmp_path, "pub fn fresh_item() -> u32 { 3 }\n").expect("write tmp");
+    fs::rename(&tmp_path, &item_path).expect("atomic rename");
+    let r_atomic = ask(&mut session);
+    assert_eq!(
+        r_atomic["stdout"].as_str().unwrap(),
+        run_cold(root, &["--agent", question])
+    );
+    assert!(
+        r_atomic["stdout"].as_str().unwrap().contains("fresh_item"),
+        "{r_atomic}"
+    );
+
+    fs::write(&item_path, "pub fn final_item() -> u32 { 4 }\n").expect("in-place write");
+    let r_edit = ask(&mut session);
+    assert_eq!(
+        r_edit["stdout"].as_str().unwrap(),
+        run_cold(root, &["--agent", question])
+    );
+    assert!(
+        r_edit["stdout"].as_str().unwrap().contains("final_item"),
+        "{r_edit}"
+    );
+
+    // Replace with a FIFO: must not hang and must match cold output.
+    fs::remove_file(&item_path).expect("remove regular file");
+    mkfifoat(CWD, &item_path, Mode::RUSR | Mode::WUSR).expect("mkfifo");
+    let r_fifo = ask(&mut session);
+    assert_eq!(
+        r_fifo["stdout"].as_str().unwrap(),
+        run_cold(root, &["--agent", question])
+    );
+    assert!(
+        !r_fifo["stdout"].as_str().unwrap().contains("final_item"),
+        "{r_fifo}"
+    );
+
+    // Recover after replacing the FIFO back with a regular file.
+    fs::remove_file(&item_path).expect("remove fifo");
+    fs::write(&item_path, "pub fn recovered_item() -> u32 { 5 }\n").expect("recreate regular");
+    let r_recovered = ask(&mut session);
+    assert_eq!(
+        r_recovered["stdout"].as_str().unwrap(),
+        run_cold(root, &["--agent", question])
+    );
+    assert!(
+        r_recovered["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("recovered_item"),
+        "{r_recovered}"
+    );
+    session.finish();
+
+    // 2. Under forced Git fallback (`GIT_INDEX_FILE`), `serve --stdio` must still preserve
+    //    tracked files in `target/` while excluding untracked `dist/` build output.
+    let fb_dir = project(&[
+        ("target/real source.rs", "pub fn billing_target() {}\n"),
+        ("dist/generated.rs", "pub fn billing_dist() {}\n"),
+        ("src/new.rs", "pub fn billing_new() {}\n"),
+    ]);
+    let fb_root = fb_dir.path();
+    git(fb_root, &["add", "-f", "target/real source.rs"]);
+
+    let index_file = fb_root.join(".git/index");
+    let mut fb_session = StdioSession::spawn(&[], &[("GIT_INDEX_FILE", index_file.as_path())]);
+    let fb_resp = fb_session.query(&json!({
+        "root": fb_root.to_str().unwrap(),
+        "question": "billing",
+        "mode": "agent",
+        "json": true,
+    }));
+    assert_eq!(fb_resp["ok"], json!(true), "{fb_resp}");
+    let payload: Value =
+        serde_json::from_str(fb_resp["stdout"].as_str().unwrap()).expect("valid json");
+    assert_eq!(
+        payload["files"],
+        json!(["src/new.rs", "target/real source.rs"])
+    );
+    fb_session.finish();
+}

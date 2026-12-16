@@ -670,4 +670,96 @@ mod tests {
         expected.sort_unstable();
         assert_eq!(bucket_sorted_definitions(&defines, |_| true).0, expected);
     }
+
+    #[test]
+    fn fuzz_dense_graph_matches_small_reference_across_collisions_and_owners() {
+        use super::{
+            active_neighbour_scores_radix, active_neighbour_scores_small, full_neighbour_scores,
+        };
+        use crate::rank::{Scan, scan::Frequencies};
+
+        let mut state = 0xD3A5_E6AF_9E37_79B9_u64;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let file_count = 540usize;
+        // Build a pool of shared fingerprints plus lower-20-bit slot collisions.
+        let shared_pool: Vec<u64> = (0..256u64)
+            .map(|i| (next_u64() & !0xFFFFF) | (i & 0x3F))
+            .collect();
+
+        let mut sources = Vec::with_capacity(file_count);
+        for file in 0..file_count {
+            // >128 definitions per file ensures total_defs >= BUCKETS (65,536) to exercise
+            // `SharedNames` filtering and in-place bucket compaction.
+            let base = (file as u64 + 1) * 1000;
+            let mut defines: Vec<u64> = (0..124u64).map(|k| base + k).collect();
+            for _ in 0..4 {
+                defines.push(shared_pool[next_u64() as usize % shared_pool.len()]);
+            }
+            defines.sort_unstable();
+            defines.dedup();
+
+            let scan = if file % 19 == 0 {
+                None
+            } else {
+                let mut idents: Vec<u64> = defines.iter().copied().take(16).collect();
+                for _ in 0..12 {
+                    idents.push(shared_pool[next_u64() as usize % shared_pool.len()]);
+                }
+                // Cross-file reference to a neighbor's otherwise-local definition.
+                let other = ((file + 7) % file_count) as u64 + 1;
+                idents.push(other * 1000 + (file as u64 % 5));
+                idents.sort_unstable();
+                idents.dedup();
+                Some(Scan {
+                    frequencies: Frequencies::zeros(0),
+                    length: idents.len() as u32,
+                    identifiers: idents.into(),
+                })
+            };
+
+            sources.push(Source {
+                path: format!("pkg/{file}.rs"),
+                size: 0,
+                defines: defines.into(),
+                hits: Hits {
+                    path: 0,
+                    definition: Vec::new(),
+                },
+                scan,
+            });
+        }
+
+        let mut scores = vec![0.0; file_count];
+        let mut active = Vec::new();
+        for (idx, score) in scores.iter_mut().enumerate() {
+            if next_u64() & 3 == 0 {
+                *score = 1.0 + f64::from((next_u64() % 9) as u8 + 1);
+                active.push(idx);
+            }
+        }
+        assert!(active.len() > super::RADIX_ACTIVE_THRESHOLD);
+
+        let expected = active_neighbour_scores_small(&sources, &scores, &active);
+        let radix = active_neighbour_scores_radix(&sources, &scores, &active);
+        let full = full_neighbour_scores(&sources, &scores);
+        for i in 0..file_count {
+            assert!(
+                (radix[i] - expected[i]).abs() <= 1e-12,
+                "radix mismatch at file {i}: {} vs {}",
+                radix[i],
+                expected[i]
+            );
+            assert!(
+                (full[i] - expected[i]).abs() <= 1e-12,
+                "full mismatch at file {i}: {} vs {}",
+                full[i],
+                expected[i]
+            );
+        }
+    }
 }

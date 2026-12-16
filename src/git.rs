@@ -49,19 +49,27 @@ const LOCATION_SETTINGS: &[&str] = &[
 /// These cannot change the local index or ignore rules. Defer to Git for
 /// any other section, malformed environment or unusually long list.
 fn config_requires_git() -> bool {
-    let count = match env::var("GIT_CONFIG_COUNT") {
-        Err(env::VarError::NotPresent) => return false,
-        Ok(count) => count,
-        Err(_) => return true,
+    config_requires_git_with(|name| env::var_os(name))
+}
+
+fn config_requires_git_with(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    let Some(count) = get("GIT_CONFIG_COUNT") else {
+        return false;
+    };
+    let Some(count) = count.to_str() else {
+        return true;
     };
     let Ok(count @ 0..=64) = count.parse::<usize>() else {
         return true;
     };
     (0..count).any(|i| {
-        let Ok(key) = env::var(format!("GIT_CONFIG_KEY_{i}")) else {
+        let Some(key) = get(&format!("GIT_CONFIG_KEY_{i}")) else {
             return true;
         };
-        !remote_only_key(&key) || env::var_os(format!("GIT_CONFIG_VALUE_{i}")).is_none()
+        let Some(key) = key.to_str() else {
+            return true;
+        };
+        !remote_only_key(key) || get(&format!("GIT_CONFIG_VALUE_{i}")).is_none()
     })
 }
 
@@ -936,6 +944,93 @@ mod tests {
             "credential.\n.helper",
         ] {
             assert!(!remote_only_key(key), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn config_requires_git_handles_boundary_and_malformed_env() {
+        use std::ffi::OsString;
+
+        let from_pairs = |pairs: &[(&str, &str)]| {
+            let pairs: Vec<(String, OsString)> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), OsString::from(*v)))
+                .collect();
+            config_requires_git_with(|name| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| k == name)
+                    .map(|(_, v)| v.clone())
+            })
+        };
+
+        assert!(!from_pairs(&[]));
+        assert!(!from_pairs(&[("GIT_CONFIG_COUNT", "0")]));
+        assert!(!from_pairs(&[
+            ("GIT_CONFIG_COUNT", "2"),
+            ("GIT_CONFIG_KEY_0", "http.followRedirects"),
+            ("GIT_CONFIG_VALUE_0", "false"),
+            (
+                "GIT_CONFIG_KEY_1",
+                "credential.https://example.org/git/.helper",
+            ),
+            ("GIT_CONFIG_VALUE_1", "store"),
+        ]));
+
+        // Malformed or oversized counts must conservatively defer to Git.
+        for bad_count in ["", "-1", "abc", "65", "999999"] {
+            assert!(
+                from_pairs(&[("GIT_CONFIG_COUNT", bad_count)]),
+                "count={bad_count:?}"
+            );
+        }
+        // Missing key or missing value must defer to Git.
+        assert!(from_pairs(&[
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", "http.proxy"),
+        ]));
+        assert!(from_pairs(&[
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_VALUE_0", "http://127.0.0.1:8080"),
+        ]));
+        // Mixed remote + local section must defer to Git.
+        assert!(from_pairs(&[
+            ("GIT_CONFIG_COUNT", "2"),
+            ("GIT_CONFIG_KEY_0", "http.proxy"),
+            ("GIT_CONFIG_VALUE_0", "http://127.0.0.1:8080"),
+            ("GIT_CONFIG_KEY_1", "core.excludesFile"),
+            ("GIT_CONFIG_VALUE_1", "/tmp/excludes"),
+        ]));
+        // Exact 64 remote-only entries stay on the native fast path.
+        let mut max_remote = vec![("GIT_CONFIG_COUNT".to_owned(), OsString::from("64"))];
+        for i in 0..64 {
+            max_remote.push((format!("GIT_CONFIG_KEY_{i}"), OsString::from("http.proxy")));
+            max_remote.push((format!("GIT_CONFIG_VALUE_{i}"), OsString::from("")));
+        }
+        assert!(!config_requires_git_with(|name| {
+            max_remote
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+        }));
+
+        // Non-UTF8 key must defer to Git; non-UTF8 value on a remote-only key is harmless.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let bad_utf8 = OsStr::from_bytes(b"http.\xff").to_os_string();
+            assert!(config_requires_git_with(|name| match name {
+                "GIT_CONFIG_COUNT" => Some(OsString::from("1")),
+                "GIT_CONFIG_KEY_0" => Some(bad_utf8.clone()),
+                "GIT_CONFIG_VALUE_0" => Some(OsString::from("1")),
+                _ => None,
+            }));
+            assert!(!config_requires_git_with(|name| match name {
+                "GIT_CONFIG_COUNT" => Some(OsString::from("1")),
+                "GIT_CONFIG_KEY_0" => Some(OsString::from("http.proxy")),
+                "GIT_CONFIG_VALUE_0" => Some(bad_utf8.clone()),
+                _ => None,
+            }));
         }
     }
 
