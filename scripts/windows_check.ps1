@@ -228,6 +228,30 @@ function Ensure-SyntheticReposPs([string]$Dir5k, [string]$Dir2k) {
     }
 }
 
+if (-not ("WhereinProcMem" -as [type])) {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+[StructLayout(LayoutKind.Sequential)]
+public struct WhereinPmc {
+    public uint cb;
+    public uint PageFaultCount;
+    public UIntPtr PeakWorkingSetSize;
+    public UIntPtr WorkingSetSize;
+    public UIntPtr QuotaPeakPagedPoolUsage;
+    public UIntPtr QuotaPagedPoolUsage;
+    public UIntPtr QuotaPeakNonPagedPoolUsage;
+    public UIntPtr QuotaNonPagedPoolUsage;
+    public UIntPtr PagefileUsage;
+    public UIntPtr PeakPagefileUsage;
+}
+public static class WhereinProcMem {
+    [DllImport("kernel32.dll")]
+    public static extern bool K32GetProcessMemoryInfo(IntPtr hProcess, out WhereinPmc ppsmemCounters, uint cb);
+}
+"@
+}
+
 function Measure-ExePs([string]$Exe, [string[]]$ExeArgs, [int]$Iterations) {
     $psi = [System.Diagnostics.ProcessStartInfo]::new($Exe)
     $psi.Arguments = ($ExeArgs | ForEach-Object {
@@ -236,8 +260,9 @@ function Measure-ExePs([string]$Exe, [string[]]$ExeArgs, [int]$Iterations) {
     $psi.UseShellExecute = $false
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
     $times = [System.Collections.Generic.List[double]]::new()
-    $peak = [int64]0
+    $peak = [uint64]0
     $outBytes = 0
     for ($k = 0; $k -lt ($Iterations + 2); $k++) {
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -251,9 +276,15 @@ function Measure-ExePs([string]$Exe, [string[]]$ExeArgs, [int]$Iterations) {
         }
         if ($k -ge 2) {
             $times.Add($sw.Elapsed.TotalMilliseconds)
-            if ($p.PeakWorkingSet64 -gt $peak) { $peak = $p.PeakWorkingSet64 }
+            $pmc = New-Object WhereinPmc
+            $pmc.cb = [uint32][System.Runtime.InteropServices.Marshal]::SizeOf($pmc)
+            if ([WhereinProcMem]::K32GetProcessMemoryInfo($p.Handle, [ref]$pmc, $pmc.cb)) {
+                $ws = $pmc.PeakWorkingSetSize.ToUInt64()
+                if ($ws -gt $peak) { $peak = $ws }
+            }
             $outBytes = [System.Text.Encoding]::UTF8.GetByteCount($out)
         }
+        $p.Dispose()
     }
     $sorted = $times | Sort-Object
     return @{

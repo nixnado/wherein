@@ -25,7 +25,7 @@ Nothing here is meant to put other tools down. Several tools do things `wherein`
 
 | Tool | Version | Runtime / footprint | Primary job |
 |---|---|---|---|
-| `wherein` | `0.2.1` | Native Rust binary (`2.39 MiB` macOS), `#![forbid(unsafe_code)]` | Question-driven file ranking, safe budgeted context, and agent starting points |
+| `wherein` | `0.2.1` | Native Rust binary (`2.39 MiB` macOS, `2.79 MiB` Windows), `#![forbid(unsafe_code)]` | Question-driven file ranking, safe budgeted context, and agent starting points |
 | `probe` (`@probelabs/probe`) | `0.6.0` | Native Rust binary (`55.0 MiB` / `57.7 MB`, bundles tree-sitter grammars) | BM25 + tree-sitter AST code search and block extraction for AI agents |
 | `ripgrep` (`rg`) | `15.1.0` / `15.2.0` | Native Rust binary | Fast regex and literal text search |
 | `repomix` | `1.19.0` | Node.js CLI (`repomix` + `secretlint` + tree-sitter) | Pack a whole repository into one AI-ready file, with optional AST compression |
@@ -50,6 +50,8 @@ Two deterministic synthetic Git repositories from [`scripts/bench.py`](https://g
 | **macOS** (Apple M1 Pro, `rustc 1.98.1`) | `synth-2k-dense` | `43.4 ms` | `43.8 ms` | `15.3 MiB` | — | — | — |
 | **macOS** (Apple M4 Max) | `synth-5k` | `47.1 ms` | — | `10.5 MiB` | `0.14 ms` (`kqueue`, `13.8 MiB` index) | `6.9 / 7.6 ms` (`5.2` Listed, `12.8 MiB`) | — |
 | **macOS** (Apple M4 Max) | `synth-2k-dense` | `26.7 ms` | — | `10.4 MiB` | `0.19 ms` (`kqueue`, `27.5 MiB` index) | `5.8 / 6.6 ms` (`4.4` Listed, `27.1 MiB`) | — |
+| **Native Windows** (16-thread, Bitdefender AV, `rustc 1.100.1`) | `synth-5k` | `66.46 / 71.02 ms` | `63.11 / 67.10 ms` | `11.0 MiB` | `8.25 / 9.32 ms` (`stat`, build `91.9 ms`) | `8.36 / 8.66 ms` (`6.57` Listed, `12.7 MiB`) | — |
+| **Native Windows** (16-thread, Bitdefender AV, `rustc 1.100.1`) | `synth-2k-dense` | `42.05 / 43.15 ms` | `43.06 / 43.65 ms` | `13.8 MiB` | `11.38 / 12.12 ms` (`stat`, build `105.3 ms`) | `12.69 / 13.72 ms` (`8.77` Listed, `27.0 MiB`) | — |
 | **Windows CI** (`windows-latest`) | `synth-5k` | `107.1 / 109.6 ms` | `106.5 / 108.4 ms` | `9.5 MiB` | — | `19.9 / 26.5 ms` (`23.1` Listed) | `102.0 ms` |
 | **Windows CI** (`windows-latest`) | `synth-2k-dense` | `95.4 / 96.5 ms` | `95.6 / 96.5 ms` | `15.1 MiB` | — | `27.9 / 32.5 ms` (`26.3` Listed) | `87.8 ms` |
 
@@ -88,8 +90,10 @@ On GitHub Actions (`windows-latest`, [`.github/workflows/windows-bench.yml`](htt
 - **Zero-spawn probe payoff:** On `BurntSushi/ripgrep` `v14.1.1` (203 files), the full `wherein` run (`19.9 ms` ASK / `20.6 ms` med, `19.1 ms` `--agent` / `19.4 ms` med, `18.4 ms` `--list 5`, `6.2 MiB` RSS) finished nearly 2x faster than spawning `git ls-files --others` by itself (`38.5 ms`), because the native directory probe verified no untracked files were present without spawning `git.exe`. On `wherein`'s own 45-file repo, `wherein.exe` ran in `19.7 ms` ASK (med `20.0`) and `11.7 ms` `--agent` (med `12.1`).
 - **In-process `Workspace` (`bench_workspace.exe`):** `synth-5k` dropped from `98.3 ms` cold to `19.9 ms` warm Q1 / `26.5 ms` warm Q2 (`23.1 ms` `Files::Listed`); `synth-2k-dense` dropped from `86.4 ms` cold to `27.9 ms` warm Q1 / `32.5 ms` warm Q2 (`26.3 ms` `Files::Listed`).
 
-**AV-hardened Windows workstation profiling (16 logical cores, Bitdefender real-time AV + Smart App Control):**
-Bitdefender adds ~100 to 140 µs per `CreateFileW` open, and Smart App Control in Enforce mode blocks unsigned local binaries (`os error 4551`). Profiling on that host drove `wherein`'s Windows I/O optimizations:
+**Native Windows workstation (16 logical cores, `rustc 1.100.1`, Bitdefender real-time AV active, Smart App Control Off):**
+- **End-to-end `wherein.exe` (`0.2.1`):** Even with Bitdefender real-time scanning active (~100 to 140 µs per `CreateFileW` open), cold CLI runs finished in `66.46 ms` ASK (`63.11 ms` `--agent`, `11.0 MiB` peak RSS) on `synth-5k`, `42.05 ms` ASK (`43.06 ms` `--agent`, `13.8 MiB` peak RSS) on `synth-2k-dense`, and `19.94 ms` ASK / `17.19 ms` `--agent` on `wherein`'s own repo.
+- **Warm sessions (`tier=stat`, bit-for-bit cold parity verified):** `serve --stdio` ran in `8.25 ms` warm (med `9.32 ms`, build `91.9 ms`) on `synth-5k`, `11.38 ms` warm (med `12.12 ms`, build `105.3 ms`) on `synth-2k-dense`, and `2.27 ms` warm (med `2.55 ms`, build `14.2 ms`) on `wherein`'s own repo. In-process `Workspace` (`bench_workspace.exe`) dropped `synth-5k` from `58.34 ms` cold to `8.36 ms` Q1 / `8.66 ms` Q2 (`6.57 ms` `Files::Listed`, `12.7 MiB` index RAM) and `synth-2k-dense` from `30.42 ms` cold to `12.69 ms` Q1 / `13.72 ms` Q2 (`8.77 ms` `Files::Listed`, `27.0 MiB` index RAM), both `identical: true`.
+- **I/O primitive profiling that drove the Windows optimizations** (measured earlier on the same host with Bitdefender + Smart App Control active):
 
 | Operation (single-threaded warm cache, Bitdefender + Smart App Control active) | Before | After optimization | Change |
 |---|---:|---:|---:|
@@ -270,7 +274,7 @@ Author-graded sanity check run at `wherein`'s earlier **24-file** state (Linux a
 - **Native Linux:** Intel Core i5-10210U (4 cores, 8 threads), `7.0.0-48-generic` x86-64, `rustc 1.100.1` (`wherein 0.2.1`; `ripgrep 15.2.0` measured on the same host in the earlier baseline). Covers `synth-5k` and `synth-2k-dense` across cold CLI, `serve --stdio` (`inotify`), and `Workspace`.
 - **macOS (Apple M1 Pro):** 8 cores (`synth-5k`/`synth-2k-dense` on `rustc 1.98.1`; 45-file self-repo and five real repos on `rustc 1.100.0`; 5,000-file monorepo on `wherein 0.2.1`), `ripgrep 15.1.0`, `probe-code 0.6.0`, `repomix 1.19.0`, `gitingest 0.3.1`, `files-to-prompt 0.6`.
 - **macOS (Apple M4 Max):** Warm `serve --stdio` (`kqueue`) and `Workspace` benchmarks across `ripgrep`, `synth-2k-dense`, `synth-5k`, `vercel/next.js`, and `synth-50k`.
-- **Windows:** Shared GitHub-hosted `windows-latest` VM (`scripts/windows_check.ps1`, `--runs 15`), plus a 16-logical-core Windows 11 laptop with Bitdefender real-time AV and Smart App Control for I/O profiling and unassisted PowerShell comparisons.
+- **Windows:** Shared GitHub-hosted `windows-latest` VM (`scripts/windows_check.ps1`, `--runs 15`), plus a native 16-logical-core Windows 11 laptop (`rustc 1.100.1`, `wherein 0.2.1`, Bitdefender real-time AV active, Smart App Control Off) covering cold CLI, `serve --stdio` (`tier=stat`), `Workspace`, I/O primitive profiling, and unassisted PowerShell comparisons.
 
 CPU, OS, and toolchain differ across hosts, so cross-platform rows cannot isolate the effect of the OS alone. Explicit `--config` overrides are documented in [docs/USAGE.md](USAGE.md).
 
