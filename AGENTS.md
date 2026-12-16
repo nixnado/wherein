@@ -58,7 +58,7 @@ Instructions and engineering invariants for AI agents and contributors working o
 
 ### 4. Performance boundaries
 - Do not add heavy runtime dependencies (no C tree-sitter grammars, no Node/Python runtime calls, no disk index).
-- Keep cold-process (warm OS page cache) CLI latency competitive with raw `ripgrep` (~10 to 55 ms on macOS, ~48 to 71 ms on the native Linux i5-10210U synthetic baseline, best of 15; real-world repos up to 5,000 files typically run ~70 to 190 ms with ~13 to 25 MiB peak RSS depending on file count and identifier vocabulary).
+- Keep cold-process (warm OS page cache) CLI latency competitive with raw `ripgrep` (~10 to 55 ms on macOS, ~26 to 37 ms on the native Linux i5-10210U synthetic baseline, best of 15; real-world repos up to 5,000 files typically run ~70 to 190 ms with ~13 to 25 MiB peak RSS depending on file count and identifier vocabulary).
 - Keep `Workspace` warm queries stat-validated and bit-for-bit identical to cold `gather()`/`rank()`.
 - Benchmark every performance change before and after on real and synthetic repos; discard changes that do not measurably improve latency or memory.
 - Keep `Cargo.toml` release profile (`lto = "fat"`, `codegen-units = 1`, `strip = "symbols"`).

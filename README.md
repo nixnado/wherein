@@ -32,12 +32,12 @@ For repeated queries, use `wherein serve --stdio` or Rust’s `Workspace` to reu
 ## Performance
 
 Median time for a fresh CLI process across 15 runs on native Linux x86-64 (Intel Core
-i5-10210U, Rust 1.98.0), with a warm OS page cache and the default configuration (no `--config`).
+i5-10210U, Rust 1.100.1), with a warm OS page cache and the default configuration (no `--config`).
 
 | Synthetic repository | Default | Agent | Peak RSS |
 |---|---:|---:|---:|
-| 5,000 files · 46.9 MiB | 59.96 ms | 52.63 ms | 10.1 MiB |
-| 2,000 dense files · 39.6 MiB | 78.30 ms | 70.42 ms | 14.4 MiB |
+| 5,000 files · 46.9 MiB | 27.47 ms | 28.59 ms | 10.1 MiB |
+| 2,000 dense files · 39.6 MiB | 38.64 ms | 37.88 ms | 12.6 MiB |
 
 Real repositories with more distinct identifiers can take longer and use more memory.
 See [benchmarks and comparisons](docs/COMPARISON.md) for real projects, macOS and Windows
