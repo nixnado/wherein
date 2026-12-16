@@ -1045,3 +1045,227 @@ fn linux_stdio_inotify_atomic_replacement_fifo_and_git_fallback() {
     );
     fb_session.finish();
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_stdio_stat_reconcile_junction_swap_root_replace_and_git_fallback() {
+    use std::process::Command;
+
+    let outside = tempfile::tempdir().expect("outside dir");
+    let canary = "WINDOWS_STDIO_JUNCTION_CANARY_991122";
+    fs::write(
+        outside.path().join("item.rs"),
+        format!("pub fn prior_item() -> &'static str {{ \"{canary}\" }}\n"),
+    )
+    .expect("outside canary");
+
+    // 1. Atomic rename, in-place CRLF edit, leaf junction swap/recovery, and parent directory
+    //    junction swap under Windows `tier=stat` reconciliation must stay fresh, never leak
+    //    outside canaries, and match cold output bit-for-bit.
+    let dir = project(&[
+        (
+            "src/item.rs",
+            "pub fn prior_item() -> u32 {\r\n    1\r\n}\r\n",
+        ),
+        (
+            "src/keep.rs",
+            "pub fn keep_item() -> u32 {\r\n    2\r\n}\r\n",
+        ),
+    ]);
+    let root = dir.path();
+    git(root, &["add", "."]);
+
+    let mut session = StdioSession::spawn(&[], &[("WHEREIN_TRACE", Path::new("1"))]);
+    let question = "item.rs prior_item fresh_item final_item recovered_item";
+    let ask = |s: &mut StdioSession| {
+        let resp = s.query(&json!({
+            "root": root.to_str().unwrap(),
+            "question": question,
+            "mode": "agent",
+        }));
+        assert_eq!(resp["ok"], json!(true), "{resp}");
+        resp
+    };
+
+    let r0 = ask(&mut session);
+    assert!(
+        r0["trace"].as_str().unwrap().contains("tier=stat"),
+        "expected windows stat tier: {}",
+        r0["trace"]
+    );
+    assert_eq!(
+        r0["stdout"].as_str().unwrap(),
+        run_cold(root, &["--agent", question])
+    );
+
+    // Atomic replacement (write temp + rename).
+    let item_path = root.join("src").join("item.rs");
+    let tmp_path = root.join("src").join("item.tmp");
+    fs::write(&tmp_path, "pub fn fresh_item() -> u32 {\r\n    3\r\n}\r\n").expect("write tmp");
+    fs::rename(&tmp_path, &item_path).expect("atomic rename");
+    let r_atomic = ask(&mut session);
+    assert_eq!(
+        r_atomic["stdout"].as_str().unwrap(),
+        run_cold(root, &["--agent", question])
+    );
+    assert!(
+        r_atomic["stdout"].as_str().unwrap().contains("fresh_item"),
+        "{r_atomic}"
+    );
+
+    // In-place CRLF edit.
+    fs::write(&item_path, "pub fn final_item() -> u32 {\r\n    4\r\n}\r\n").expect("in-place");
+    let r_edit = ask(&mut session);
+    assert_eq!(
+        r_edit["stdout"].as_str().unwrap(),
+        run_cold(root, &["--agent", question])
+    );
+    assert!(
+        r_edit["stdout"].as_str().unwrap().contains("final_item"),
+        "{r_edit}"
+    );
+
+    // Replace leaf file with an NTFS junction pointing outside: must not leak and must match cold.
+    fs::remove_file(&item_path).expect("remove item.rs");
+    let status = Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            item_path.to_str().unwrap(),
+            outside.path().to_str().unwrap(),
+        ])
+        .status()
+        .expect("mklink /J leaf");
+    assert!(status.success(), "mklink /J leaf failed");
+    let r_leaf_junc = ask(&mut session);
+    assert_eq!(
+        r_leaf_junc["stdout"].as_str().unwrap(),
+        run_cold(root, &["--agent", question])
+    );
+    assert!(
+        !r_leaf_junc["stdout"].as_str().unwrap().contains(canary),
+        "stdio leaked through leaf NTFS junction: {r_leaf_junc}"
+    );
+    assert!(
+        !r_leaf_junc["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("final_item"),
+        "{r_leaf_junc}"
+    );
+
+    // Recover after replacing the leaf junction back with a regular file.
+    fs::remove_dir(&item_path).expect("remove leaf junction");
+    fs::write(
+        &item_path,
+        "pub fn recovered_item() -> u32 {\r\n    5\r\n}\r\n",
+    )
+    .expect("recreate regular");
+    let r_recovered = ask(&mut session);
+    assert_eq!(
+        r_recovered["stdout"].as_str().unwrap(),
+        run_cold(root, &["--agent", question])
+    );
+    assert!(
+        r_recovered["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("recovered_item"),
+        "{r_recovered}"
+    );
+
+    // Replace parent directory `src` with an NTFS junction pointing outside: must never leak.
+    let src_dir = root.join("src");
+    fs::remove_dir_all(&src_dir).expect("remove src");
+    let status = Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            src_dir.to_str().unwrap(),
+            outside.path().to_str().unwrap(),
+        ])
+        .status()
+        .expect("mklink /J dir");
+    assert!(status.success(), "mklink /J dir failed");
+    let r_dir_junc = ask(&mut session);
+    assert_eq!(
+        r_dir_junc["stdout"].as_str().unwrap(),
+        run_cold(root, &["--agent", question])
+    );
+    assert!(
+        !r_dir_junc["stdout"].as_str().unwrap().contains(canary),
+        "stdio leaked through parent NTFS junction: {r_dir_junc}"
+    );
+    session.finish();
+
+    // 2. Pinned `--root` replaced by an NTFS junction must be rejected cleanly (`ok: false`).
+    let pin_parent = tempfile::tempdir().expect("pin parent");
+    let pinned_dir = pin_parent.path().join("repo");
+    fs::create_dir_all(pinned_dir.join("src")).expect("create pinned repo");
+    git(&pinned_dir, &["init", "-q"]);
+    fs::write(
+        pinned_dir.join("src").join("a.rs"),
+        "pub fn pinned_ok() -> u32 { 1 }\n",
+    )
+    .expect("write pinned");
+    git(&pinned_dir, &["add", "."]);
+
+    let mut pinned = StdioSession::spawn(&["--root", pinned_dir.to_str().unwrap()], &[]);
+    let ok_resp = pinned.query(&json!({
+        "question": "pinned_ok",
+        "mode": "list",
+    }));
+    assert_eq!(ok_resp["ok"], json!(true), "{ok_resp}");
+
+    fs::remove_dir_all(&pinned_dir).expect("remove pinned dir");
+    let status = Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            pinned_dir.to_str().unwrap(),
+            outside.path().to_str().unwrap(),
+        ])
+        .status()
+        .expect("mklink /J pinned root");
+    assert!(status.success(), "mklink /J pinned root failed");
+    let rejected = pinned.query(&json!({
+        "question": "prior_item",
+        "mode": "list",
+    }));
+    assert_eq!(
+        rejected["ok"],
+        json!(false),
+        "pinned root swapped for junction must be rejected: {rejected}"
+    );
+    pinned.finish();
+
+    // 3. Under forced Git fallback (`GIT_INDEX_FILE`), `serve --stdio` on Windows must still
+    //    preserve tracked files in `target/` while excluding untracked `dist/` build output.
+    let fb_dir = project(&[
+        ("target/real source.rs", "pub fn billing_target() {}\n"),
+        ("dist/generated.rs", "pub fn billing_dist() {}\n"),
+        ("src/new.rs", "pub fn billing_new() {}\n"),
+    ]);
+    let fb_root = fb_dir.path();
+    git(fb_root, &["add", "-f", "target/real source.rs"]);
+
+    let index_file = fb_root.join(".git").join("index");
+    let mut fb_session = StdioSession::spawn(&[], &[("GIT_INDEX_FILE", index_file.as_path())]);
+    let fb_resp = fb_session.query(&json!({
+        "root": fb_root.to_str().unwrap(),
+        "question": "billing",
+        "mode": "agent",
+        "json": true,
+    }));
+    assert_eq!(fb_resp["ok"], json!(true), "{fb_resp}");
+    let payload: Value =
+        serde_json::from_str(fb_resp["stdout"].as_str().unwrap()).expect("valid json");
+    assert_eq!(
+        payload["files"],
+        json!(["src/new.rs", "target/real source.rs"])
+    );
+    fb_session.finish();
+}

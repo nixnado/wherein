@@ -1140,4 +1140,105 @@ mod tests {
             assert_eq!(small.reserve(4096), 4096);
         }
     }
+
+    #[test]
+    fn fuzz_dir_cursor_stat_and_read_stay_consistent_across_random_mutations() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let rels = [
+            "top.rs",
+            "a/one.rs",
+            "a/two.rs",
+            "a/deep/three.rs",
+            "b/four.rs",
+            "b/five.bin",
+        ];
+        for rel in rels {
+            let full = root.join(rel);
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent).expect("create parent");
+            }
+            fs::write(&full, format!("// init {rel}\n")).expect("init write");
+        }
+
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        let mut present = [true; 6];
+        let mut binary = [false; 6];
+        let budget = ReadBudget::new(rels.len(), 1024 * 1024, 2048);
+
+        for step in 0..64 {
+            let idx = (next_u64() as usize) % rels.len();
+            let full = root.join(rels[idx]);
+            match next_u64() % 4 {
+                0 => {
+                    // Delete file.
+                    if present[idx] {
+                        fs::remove_file(&full).expect("remove");
+                        present[idx] = false;
+                        binary[idx] = false;
+                    }
+                }
+                1 => {
+                    // Write variable-length UTF-8 text (including CRLF).
+                    let reps = 1 + ((next_u64() as usize) % 24);
+                    let content =
+                        format!("pub fn step_{step}_{idx}() -> u64 {{ {reps} }}\r\n").repeat(reps);
+                    fs::write(&full, content).expect("write text");
+                    present[idx] = true;
+                    binary[idx] = false;
+                }
+                2 => {
+                    // Write binary payload containing NUL bytes.
+                    let mut raw = format!("bin_{step}_{idx}").into_bytes();
+                    raw.push(0);
+                    raw.extend_from_slice(&[0xff, 0xfe, (step & 0xff) as u8]);
+                    fs::write(&full, raw).expect("write binary");
+                    present[idx] = true;
+                    binary[idx] = true;
+                }
+                _ => {
+                    // Atomic rename replacement.
+                    let tmp = root.join(format!("tmp_{step}_{idx}.part"));
+                    fs::write(&tmp, format!("pub fn renamed_{step}_{idx}() {{}}\n"))
+                        .expect("write tmp");
+                    fs::rename(&tmp, &full).expect("rename");
+                    present[idx] = true;
+                    binary[idx] = false;
+                }
+            }
+
+            let root_dir = RootDir::open(root).expect("RootDir::open");
+            let mut stat_cursor = root_dir.cursor();
+            let mut read_cursor = root_dir.cursor();
+            let mut buf = Vec::new();
+            for (i, rel) in rels.iter().enumerate() {
+                let st = stat_cursor.stat_regular(rel);
+                let rd = read_cursor.read_regular_stamped(rel, &budget, None, &mut buf);
+                if !present[i] {
+                    assert!(st.is_none(), "step {step}: deleted {rel} should not stat");
+                    assert!(rd.is_none(), "step {step}: deleted {rel} should not read");
+                } else {
+                    let st = st.expect("present file must stat");
+                    let (rd_stamp, _, outcome) = rd.expect("present file must read");
+                    assert!(
+                        st.matches(&rd_stamp),
+                        "step {step}: stamp mismatch for {rel}: stat={st:?} read={rd_stamp:?}"
+                    );
+                    let expected = if binary[i] {
+                        ReadOutcome::Binary
+                    } else {
+                        ReadOutcome::Text
+                    };
+                    assert_eq!(outcome, expected, "step {step}: outcome mismatch for {rel}");
+                }
+            }
+        }
+    }
 }

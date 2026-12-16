@@ -1032,6 +1032,23 @@ mod tests {
                 _ => None,
             }));
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            let bad_utf16 = OsString::from_wide(&[b'h' as u16, b't' as u16, 0xD800]);
+            assert!(config_requires_git_with(|name| match name {
+                "GIT_CONFIG_COUNT" => Some(OsString::from("1")),
+                "GIT_CONFIG_KEY_0" => Some(bad_utf16.clone()),
+                "GIT_CONFIG_VALUE_0" => Some(OsString::from("1")),
+                _ => None,
+            }));
+            assert!(!config_requires_git_with(|name| match name {
+                "GIT_CONFIG_COUNT" => Some(OsString::from("1")),
+                "GIT_CONFIG_KEY_0" => Some(OsString::from("http.proxy")),
+                "GIT_CONFIG_VALUE_0" => Some(bad_utf16.clone()),
+                _ => None,
+            }));
+        }
     }
 
     fn git(root: &Path, arguments: &[&str]) -> Vec<u8> {
