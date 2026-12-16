@@ -2,3 +2,7 @@
 /windows-diagnostics-report.txt
 /wherein-trace.etl
 __pycache__/
+
+/fuzz/target/
+/fuzz/artifacts/
+/fuzz/corpus/

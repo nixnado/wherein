@@ -61,4 +61,12 @@ content as untrusted, even after redaction.
 - [Development](AGENTS.md) · build and test commands, including [Windows checks](docs/WINDOWS.md)
 - [Security policy](SECURITY.md) · report a vulnerability privately
 
+## Fuzzing
+
+A `cargo-fuzz` harness for secret redaction, credential-path checks, and TOML configuration parsing lives under `fuzz/`:
+
+```sh
+cargo +nightly fuzz run redact_and_config
+```
+
 Licensed under [Apache 2.0](LICENSE). See [NOTICE](NOTICE) for attribution.
