@@ -147,35 +147,33 @@ struct RepoListing {
 /// point such as an NTFS junction).
 #[inline]
 fn is_plain_dir_meta(meta: &fs::Metadata) -> bool {
-    if !meta.is_dir() || meta.file_type().is_symlink() {
-        return false;
-    }
+    let plain = meta.is_dir() && !meta.file_type().is_symlink();
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return false;
-        }
+        plain && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
     }
-    true
+    #[cfg(not(windows))]
+    {
+        plain
+    }
 }
 
 /// Returns `true` when `meta` describes a regular file (not a symlink or Windows reparse point).
 #[inline]
 fn is_plain_file_meta(meta: &fs::Metadata) -> bool {
-    if !meta.is_file() || meta.file_type().is_symlink() {
-        return false;
-    }
+    let plain = meta.is_file() && !meta.file_type().is_symlink();
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return false;
-        }
+        plain && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
     }
-    true
+    #[cfg(not(windows))]
+    {
+        plain
+    }
 }
 
 struct RepoEntry {
@@ -246,17 +244,16 @@ impl RepoEntry {
     #[cfg(not(unix))]
     fn root_matches(&self) -> bool {
         fs::symlink_metadata(&self.root).is_ok_and(|m| {
-            if !is_plain_dir_meta(&m) {
-                return false;
-            }
+            let plain = is_plain_dir_meta(&m);
             #[cfg(windows)]
             {
                 use std::os::windows::fs::MetadataExt;
-                if m.creation_time() != self.root_creation_time {
-                    return false;
-                }
+                plain && m.creation_time() == self.root_creation_time
             }
-            true
+            #[cfg(not(windows))]
+            {
+                plain
+            }
         })
     }
 
@@ -314,23 +311,20 @@ impl PinnedRoot {
             return false;
         }
         fs::symlink_metadata(&self.path).is_ok_and(|meta| {
-            if !is_plain_dir_meta(&meta) {
-                return false;
-            }
+            let plain = is_plain_dir_meta(&meta);
             #[cfg(windows)]
             {
                 use std::os::windows::fs::MetadataExt;
-                if meta.creation_time() != self.creation_time {
-                    return false;
-                }
+                plain && meta.creation_time() == self.creation_time
             }
             #[cfg(unix)]
             {
-                if meta.dev() != self.dev || meta.ino() != self.ino {
-                    return false;
-                }
+                plain && meta.dev() == self.dev && meta.ino() == self.ino
             }
-            true
+            #[cfg(not(any(unix, windows)))]
+            {
+                plain
+            }
         })
     }
 }
