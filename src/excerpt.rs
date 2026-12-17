@@ -192,7 +192,7 @@ pub(crate) fn excerpt_with_line_map(
             .iter()
             .map(|line| line.len())
             .sum::<usize>()
-            + 40
+            + 56
     };
     let mut chosen: Vec<Span> = Vec::new();
     let mut used = 0;
@@ -262,6 +262,13 @@ pub(crate) fn excerpt_with_line_map(
     for span in merged {
         if span.start > next {
             shown.push_str(&marker(orig_start(next), orig_end(span.start - 1)));
+        }
+        if span.start > 0 {
+            shown.push_str(&format!(
+                "[lines {}-{}]\n",
+                orig_start(span.start),
+                orig_end(span.end - 1)
+            ));
         }
         for line in &lines[span.start..span.end] {
             shown.push_str(line);
