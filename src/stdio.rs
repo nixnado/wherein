@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Budget, Config, Error, Files, Shown,
     files::{project_files_with_config_counted, select_bounded},
-    git::{self, Listing},
+    git::Listing,
     index,
     inv_index::{InvertedIndex, QueryScratch},
 };
@@ -143,12 +143,47 @@ struct RepoListing {
     tracked_build_dirs: FxHashSet<String>,
 }
 
+/// Returns `true` when `meta` describes a regular directory (not a symlink or Windows reparse
+/// point such as an NTFS junction).
+#[inline]
+fn is_plain_dir_meta(meta: &fs::Metadata) -> bool {
+    let plain = meta.is_dir() && !meta.file_type().is_symlink();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        plain && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+    }
+    #[cfg(not(windows))]
+    {
+        plain
+    }
+}
+
+/// Returns `true` when `meta` describes a regular file (not a symlink or Windows reparse point).
+#[inline]
+fn is_plain_file_meta(meta: &fs::Metadata) -> bool {
+    let plain = meta.is_file() && !meta.file_type().is_symlink();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        plain && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+    }
+    #[cfg(not(windows))]
+    {
+        plain
+    }
+}
+
 struct RepoEntry {
     root: PathBuf,
     #[cfg(unix)]
     root_dev: u64,
     #[cfg(unix)]
     root_ino: u64,
+    #[cfg(windows)]
+    root_creation_time: u64,
     index: InvertedIndex,
     omitted_files: usize,
     extensions: HashSet<String>,
@@ -209,15 +244,16 @@ impl RepoEntry {
     #[cfg(not(unix))]
     fn root_matches(&self) -> bool {
         fs::symlink_metadata(&self.root).is_ok_and(|m| {
+            let plain = is_plain_dir_meta(&m);
             #[cfg(windows)]
             {
                 use std::os::windows::fs::MetadataExt;
-                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-                if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                    return false;
-                }
+                plain && m.creation_time() == self.root_creation_time
             }
-            m.is_dir() && !m.file_type().is_symlink()
+            #[cfg(not(windows))]
+            {
+                plain
+            }
         })
     }
 
@@ -243,29 +279,30 @@ struct PinnedRoot {
     dev: u64,
     #[cfg(unix)]
     ino: u64,
+    #[cfg(windows)]
+    creation_time: u64,
 }
 
 impl PinnedRoot {
     fn open(dir: &Path) -> Result<Self, Error> {
         let path = fs::canonicalize(dir).map_err(|_| Error::Root)?;
         let meta = fs::symlink_metadata(&path).map_err(|_| Error::Root)?;
-        if !meta.is_dir() || meta.file_type().is_symlink() {
+        if !is_plain_dir_meta(&meta) {
             return Err(Error::Root);
         }
         #[cfg(windows)]
-        {
+        let creation_time = {
             use std::os::windows::fs::MetadataExt;
-            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                return Err(Error::Root);
-            }
-        }
+            meta.creation_time()
+        };
         Ok(Self {
             path,
             #[cfg(unix)]
             dev: meta.dev(),
             #[cfg(unix)]
             ino: meta.ino(),
+            #[cfg(windows)]
+            creation_time,
         })
     }
 
@@ -274,24 +311,20 @@ impl PinnedRoot {
             return false;
         }
         fs::symlink_metadata(&self.path).is_ok_and(|meta| {
-            if !meta.is_dir() || meta.file_type().is_symlink() {
-                return false;
-            }
+            let plain = is_plain_dir_meta(&meta);
             #[cfg(windows)]
             {
                 use std::os::windows::fs::MetadataExt;
-                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-                if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                    return false;
-                }
+                plain && meta.creation_time() == self.creation_time
             }
             #[cfg(unix)]
             {
-                if meta.dev() != self.dev || meta.ino() != self.ino {
-                    return false;
-                }
+                plain && meta.dev() == self.dev && meta.ino() == self.ino
             }
-            true
+            #[cfg(not(any(unix, windows)))]
+            {
+                plain
+            }
         })
     }
 }
@@ -318,6 +351,8 @@ struct OversizedKey {
     root_dev: u64,
     #[cfg(unix)]
     root_ino: u64,
+    #[cfg(windows)]
+    root_creation_time: u64,
     index_len: Option<u64>,
     #[cfg(unix)]
     index_mtime_sec: i64,
@@ -329,26 +364,29 @@ struct OversizedKey {
 
 fn current_oversized_key(canonical: &Path) -> Option<OversizedKey> {
     let meta = fs::symlink_metadata(canonical).ok()?;
-    if !meta.is_dir() || meta.file_type().is_symlink() {
+    if !is_plain_dir_meta(&meta) {
         return None;
     }
     #[cfg(windows)]
-    {
+    let root_creation_time = {
         use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return None;
-        }
-    }
-    // Check `.git/index` strictly inside `canonical` without resolving untrusted external `gitdir:`.
-    let idx_meta = fs::symlink_metadata(canonical.join(".git/index"))
+        meta.creation_time()
+    };
+    // Check `.git/index` strictly inside `canonical` without resolving untrusted external `gitdir:`
+    // or traversing a symlinked/junctioned `.git` directory.
+    let dot_git = canonical.join(".git");
+    let idx_meta = fs::symlink_metadata(&dot_git)
         .ok()
-        .filter(|m| m.is_file() && !m.file_type().is_symlink());
+        .filter(is_plain_dir_meta)
+        .and_then(|_| fs::symlink_metadata(dot_git.join("index")).ok())
+        .filter(is_plain_file_meta);
     Some(OversizedKey {
         #[cfg(unix)]
         root_dev: meta.dev(),
         #[cfg(unix)]
         root_ino: meta.ino(),
+        #[cfg(windows)]
+        root_creation_time,
         index_len: idx_meta.as_ref().map(fs::Metadata::len),
         #[cfg(unix)]
         index_mtime_sec: idx_meta.as_ref().map_or(0, MetadataExt::mtime),
@@ -578,11 +616,16 @@ impl SessionState {
 
     fn open_repo(&mut self, canonical: &Path) -> Result<Option<RepoEntry>, Error> {
         let meta = fs::symlink_metadata(canonical).map_err(|_| Error::Root)?;
-        if !meta.is_dir() || meta.file_type().is_symlink() {
+        if !is_plain_dir_meta(&meta) {
             return Err(Error::Root);
         }
         #[cfg(unix)]
         let (root_dev, root_ino) = (meta.dev(), meta.ino());
+        #[cfg(windows)]
+        let root_creation_time = {
+            use std::os::windows::fs::MetadataExt;
+            meta.creation_time()
+        };
 
         let listing = list_repo_files(canonical, &self.config)?;
 
@@ -639,6 +682,8 @@ impl SessionState {
             root_dev,
             #[cfg(unix)]
             root_ino,
+            #[cfg(windows)]
+            root_creation_time,
             index,
             omitted_files: listing.omitted_files,
             extensions: listing.extensions,
@@ -1018,82 +1063,59 @@ fn collect_tracked_build_entries(tracked: &[String]) -> (FxHashSet<String>, FxHa
 }
 
 fn list_repo_files(root: &Path, config: &Config) -> Result<RepoListing, Error> {
-    match Listing::start_canonical(root)? {
-        Some(mut listing) => {
-            let raw_tracked = std::mem::take(&mut listing.tracked);
+    let mut listing = Listing::start_canonical(root)?;
+    let raw_tracked = std::mem::take(&mut listing.tracked);
+    #[cfg(unix)]
+    let (tracked_build_paths, tracked_build_dirs) = collect_tracked_build_entries(&raw_tracked);
+    let (tracked, tracked_omitted) = project_files_with_config_counted(raw_tracked, config, false);
+    let (untracked, untracked_omitted) =
+        project_files_with_config_counted(listing.untracked()?, config, true);
+    if tracked.is_empty() {
+        let extensions = index::extensions(&untracked);
+        return Ok(RepoListing {
+            listed: untracked,
+            omitted_files: untracked_omitted,
+            extensions,
             #[cfg(unix)]
-            let (tracked_build_paths, tracked_build_dirs) =
-                collect_tracked_build_entries(&raw_tracked);
-            let (tracked, tracked_omitted) =
-                project_files_with_config_counted(raw_tracked, config, false);
-            let (untracked, untracked_omitted) =
-                project_files_with_config_counted(listing.untracked()?, config, true);
-            if tracked.is_empty() {
-                let extensions = index::extensions(&untracked);
-                return Ok(RepoListing {
-                    listed: untracked,
-                    omitted_files: untracked_omitted,
-                    extensions,
-                    #[cfg(unix)]
-                    tracked_empty: true,
-                    #[cfg(unix)]
-                    tracked_build_paths,
-                    #[cfg(unix)]
-                    tracked_build_dirs,
-                });
-            }
-            let extensions = index::extensions(&tracked);
-            if untracked.is_empty() {
-                return Ok(RepoListing {
-                    listed: tracked,
-                    omitted_files: tracked_omitted,
-                    extensions,
-                    #[cfg(unix)]
-                    tracked_empty: false,
-                    #[cfg(unix)]
-                    tracked_build_paths,
-                    #[cfg(unix)]
-                    tracked_build_dirs,
-                });
-            }
-            let mut every: Vec<String> = tracked.into_iter().chain(untracked).collect();
-            every.sort_unstable();
-            every.dedup();
-            let (selected, merged_omitted) = select_bounded(every);
-            let total_omitted = tracked_omitted
-                .saturating_add(untracked_omitted)
-                .saturating_add(merged_omitted);
-            Ok(RepoListing {
-                listed: selected,
-                omitted_files: total_omitted,
-                extensions,
-                #[cfg(unix)]
-                tracked_empty: false,
-                #[cfg(unix)]
-                tracked_build_paths,
-                #[cfg(unix)]
-                tracked_build_dirs,
-            })
-        }
-        None => {
-            let raw = git::every_file(root)?;
+            tracked_empty: true,
             #[cfg(unix)]
-            let (tracked_build_paths, tracked_build_dirs) = collect_tracked_build_entries(&raw);
-            let (listed, omitted_files) = project_files_with_config_counted(raw, config, false);
-            let extensions = index::extensions(&listed);
-            Ok(RepoListing {
-                listed,
-                omitted_files,
-                extensions,
-                #[cfg(unix)]
-                tracked_empty: true,
-                #[cfg(unix)]
-                tracked_build_paths,
-                #[cfg(unix)]
-                tracked_build_dirs,
-            })
-        }
+            tracked_build_paths,
+            #[cfg(unix)]
+            tracked_build_dirs,
+        });
     }
+    let extensions = index::extensions(&tracked);
+    if untracked.is_empty() {
+        return Ok(RepoListing {
+            listed: tracked,
+            omitted_files: tracked_omitted,
+            extensions,
+            #[cfg(unix)]
+            tracked_empty: false,
+            #[cfg(unix)]
+            tracked_build_paths,
+            #[cfg(unix)]
+            tracked_build_dirs,
+        });
+    }
+    let mut every: Vec<String> = tracked.into_iter().chain(untracked).collect();
+    every.sort_unstable();
+    every.dedup();
+    let (selected, merged_omitted) = select_bounded(every);
+    let total_omitted = tracked_omitted
+        .saturating_add(untracked_omitted)
+        .saturating_add(merged_omitted);
+    Ok(RepoListing {
+        listed: selected,
+        omitted_files: total_omitted,
+        extensions,
+        #[cfg(unix)]
+        tracked_empty: false,
+        #[cfg(unix)]
+        tracked_build_paths,
+        #[cfg(unix)]
+        tracked_build_dirs,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

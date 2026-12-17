@@ -1,13 +1,13 @@
 [package]
 name = "wherein"
-version = "0.2.0"
+version = "0.2.2"
 description = "Finds the files of a project that a question is about, fast and without an index, and builds safe, budgeted context for a language model"
 edition = "2024"
 rust-version = "1.98"
 license = "Apache-2.0"
 repository = "https://github.com/nixnado/wherein"
 readme = "README.md"
-exclude = [".cargo/", ".github/", "Makefile", "scripts/", "examples/"]
+exclude = [".cargo/", ".github/", "Makefile", "scripts/", "examples/", "fuzz/"]
 keywords = ["llm", "context", "code-search", "repository-map", "bm25"]
 categories = ["command-line-utilities", "development-tools", "text-processing"]
 

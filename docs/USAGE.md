@@ -11,18 +11,18 @@ This guide covers both ways to use `wherein`:
 
 ### Installing the CLI
 
-From crates.io (once published):
+From crates.io with Rust 1.98 or later:
 
 ```bash
 cargo install wherein
 ```
 
-From a local checkout or private Git repository:
+From a local checkout or the upstream repository:
 
 ```bash
 cargo install --path /path/to/wherein
 # or
-cargo install --git ssh://git@github.com/nixnado/wherein.git
+cargo install --git https://github.com/nixnado/wherein
 ```
 
 ### Basic syntax
@@ -392,7 +392,7 @@ let selection = wherein::gather_focused(
 )?;
 ```
 
-Files inside `focus` and files linked to them by shared definitions are prioritized. `Workspace::gather_focused` and `Workspace::rank_focused` provide the same behavior with caching.
+Files inside `focus` and files linked to them by shared definitions are prioritized. `Workspace::gather_focused` and `Workspace::rank_focused` provide the same behavior with caching. In large monorepos where multiple packages share similar filenames or symbols, use `focus` (in the library or `serve --stdio`) to prefer a target package while keeping cross-package siblings visible, or pass `-C packages/<name>` on the CLI to scope directly to one package while still reading the root `.git/index` (see [docs/COMPARISON.md](COMPARISON.md) for measured monorepo results).
 
 ### 4. Supplying your own file list (`Files::Listed`)
 
@@ -496,3 +496,5 @@ Harnesses that also read or filter files on their own can call `wherein`'s expor
 - `wherein` never makes network calls and never writes an index to disk.
 - At most 250,000 files are indexed per call (prioritizing source code and balanced across folders when a repository exceeds the cap); if more eligible files exist, the map header, `Selection::omitted_files()`, `RankReport::omitted_files`, and a warning on CLI `stderr` report how many were skipped. Files larger than 256 KiB are listed without reading their contents; binary files containing a NUL byte are skipped (neither listed nor read). Every readable file up to 256 KiB is read in full while total bytes read stay within the 256 MiB budget.
 - Credential filtering and secret redaction are best-effort pattern matching, not a security guarantee. Always review output before sending it to an external model or service.
+
+See [How wherein builds context](DESIGN.md) for file limits, ranking and redaction caveats.

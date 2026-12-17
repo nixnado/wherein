@@ -16,7 +16,7 @@ use std::{
 use crate::{
     Budget, Config, Error, Files, Ranked, Selection,
     files::{project_files_with_config_counted, select_bounded},
-    git::{self, Listing},
+    git::Listing,
     index,
     inv_index::{InvertedIndex, QueryScratch},
 };
@@ -264,42 +264,32 @@ impl Workspace {
                 let exts = index::extensions(&listed);
                 Ok((listed, omitted, exts))
             }
-            Files::Git => match Listing::start_canonical(&self.root)? {
-                Some(mut listing) => {
-                    let (tracked, tracked_omitted) = project_files_with_config_counted(
-                        std::mem::take(&mut listing.tracked),
-                        &self.config,
-                        false,
-                    );
-                    let (untracked, untracked_omitted) =
-                        project_files_with_config_counted(listing.untracked()?, &self.config, true);
-                    if tracked.is_empty() {
-                        let exts = index::extensions(&untracked);
-                        return Ok((untracked, untracked_omitted, exts));
-                    }
-                    let exts = index::extensions(&tracked);
-                    if untracked.is_empty() {
-                        return Ok((tracked, tracked_omitted, exts));
-                    }
-                    let mut every: Vec<String> = tracked.into_iter().chain(untracked).collect();
-                    every.sort_unstable();
-                    every.dedup();
-                    let (selected, merged_omitted) = select_bounded(every);
-                    let total_omitted = tracked_omitted
-                        .saturating_add(untracked_omitted)
-                        .saturating_add(merged_omitted);
-                    Ok((selected, total_omitted, exts))
+            Files::Git => {
+                let mut listing = Listing::start_canonical(&self.root)?;
+                let (tracked, tracked_omitted) = project_files_with_config_counted(
+                    std::mem::take(&mut listing.tracked),
+                    &self.config,
+                    false,
+                );
+                let (untracked, untracked_omitted) =
+                    project_files_with_config_counted(listing.untracked()?, &self.config, true);
+                if tracked.is_empty() {
+                    let exts = index::extensions(&untracked);
+                    return Ok((untracked, untracked_omitted, exts));
                 }
-                None => {
-                    let (listed, omitted) = project_files_with_config_counted(
-                        git::every_file(&self.root)?,
-                        &self.config,
-                        false,
-                    );
-                    let exts = index::extensions(&listed);
-                    Ok((listed, omitted, exts))
+                let exts = index::extensions(&tracked);
+                if untracked.is_empty() {
+                    return Ok((tracked, tracked_omitted, exts));
                 }
-            },
+                let mut every: Vec<String> = tracked.into_iter().chain(untracked).collect();
+                every.sort_unstable();
+                every.dedup();
+                let (selected, merged_omitted) = select_bounded(every);
+                let total_omitted = tracked_omitted
+                    .saturating_add(untracked_omitted)
+                    .saturating_add(merged_omitted);
+                Ok((selected, total_omitted, exts))
+            }
         }
     }
 }

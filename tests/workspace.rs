@@ -357,3 +357,65 @@ fn workspace_respects_max_memory_bytes_and_falls_back_to_cold() {
     assert!(roomy_ws.cached_files() >= 2);
     assert!(roomy_ws.memory_bytes() > 0);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_atomic_replacement_drops_cached_text_and_tracks_later_edits() {
+    let directory = project(&[("src/item.rs", "pub fn prior_item() {}\n")]);
+    let root = directory.path();
+    git(root, &["add", "."]);
+    let mut ws = wherein::Workspace::open(root).unwrap();
+    let question = "item.rs prior fresh final";
+    let path = root.join("src/item.rs");
+    let mut previous = ws.gather(Files::Git, question, Budget::ASK).unwrap();
+    for (name, atomic) in [("fresh", true), ("final", false)] {
+        let contents = format!("pub fn {name}_item() {{}}\n");
+        if atomic {
+            let temp = root.join("src/item.tmp");
+            fs::write(&temp, contents).unwrap();
+            fs::rename(temp, &path).unwrap();
+        } else {
+            fs::write(&path, contents).unwrap();
+        }
+        let warm = ws.gather(Files::Git, question, Budget::ASK).unwrap();
+        assert_ne!(warm, previous);
+        assert_eq!(
+            warm,
+            wherein::gather(root, Files::Git, question, Budget::ASK).unwrap()
+        );
+        previous = warm;
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_cached_file_rejects_fifo_and_recovers_after_recreation() {
+    use rustix::fs::{CWD, Mode, mkfifoat};
+
+    let directory = project(&[
+        ("item.rs", "pub fn prior_item() {}\n"),
+        ("keep.rs", "pub fn keep() {}\n"),
+    ]);
+    let root = directory.path();
+    git(root, &["add", "."]);
+    let path = root.join("item.rs");
+    let mut ws = wherein::Workspace::open(root).unwrap();
+    let question = "item.rs prior_item fresh_item";
+    let original = ws.gather(Files::Git, question, Budget::ASK).unwrap();
+    fs::remove_file(&path).unwrap();
+    mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
+    let missing = ws.gather(Files::Git, question, Budget::ASK).unwrap();
+    assert_ne!(original, missing);
+    assert_eq!(
+        missing,
+        wherein::gather(root, Files::Git, question, Budget::ASK).unwrap()
+    );
+    fs::remove_file(&path).unwrap();
+    fs::write(path, "pub fn fresh_item() {}\n").unwrap();
+    let restored = ws.gather(Files::Git, question, Budget::ASK).unwrap();
+    assert_ne!(restored, missing);
+    assert_eq!(
+        restored,
+        wherein::gather(root, Files::Git, question, Budget::ASK).unwrap()
+    );
+}

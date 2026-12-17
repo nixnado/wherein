@@ -43,8 +43,46 @@ const LOCATION_SETTINGS: &[&str] = &[
     "GIT_DISCOVERY_ACROSS_FILESYSTEM",
     "GIT_CONFIG",
     "GIT_CONFIG_PARAMETERS",
-    "GIT_CONFIG_COUNT",
 ];
+
+/// Editors often inject HTTP and credential settings for remote access.
+/// These cannot change the local index or ignore rules. Defer to Git for
+/// any other section, malformed environment or unusually long list.
+fn config_requires_git() -> bool {
+    config_requires_git_with(|name| env::var_os(name))
+}
+
+fn config_requires_git_with(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    let Some(count) = get("GIT_CONFIG_COUNT") else {
+        return false;
+    };
+    let Some(count) = count.to_str() else {
+        return true;
+    };
+    let Ok(count @ 0..=64) = count.parse::<usize>() else {
+        return true;
+    };
+    (0..count).any(|i| {
+        let Some(key) = get(&format!("GIT_CONFIG_KEY_{i}")) else {
+            return true;
+        };
+        let Some(key) = key.to_str() else {
+            return true;
+        };
+        !remote_only_key(key) || get(&format!("GIT_CONFIG_VALUE_{i}")).is_none()
+    })
+}
+
+fn remote_only_key(key: &str) -> bool {
+    let Some((section, rest)) = key.split_once('.') else {
+        return false;
+    };
+    let name = rest.rsplit('.').next().unwrap_or_default();
+    matches!(section, "http" | "credential")
+        && name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !key.contains(['\r', '\n'])
+}
 
 /// The `git` program to run.
 ///
@@ -160,6 +198,8 @@ enum Untracked {
     Empty,
     /// A background `git ls-files --others --exclude-standard` process is running.
     Git(Child),
+    /// Already collected by the tagged Git fallback.
+    Collected(Vec<String>),
 }
 
 /// A listing of a project's files under way: the tracked files are known, and untracked files are
@@ -176,15 +216,42 @@ impl Listing {
         Self::start_inner(root, false)
     }
 
-    /// Same as [`Self::start`] when `root` is already canonical, saving a `canonicalize` call.
-    pub fn start_canonical(root: &Path) -> Result<Option<Self>, Error> {
-        Self::start_inner(root, true)
+    /// Preserve tracked status even when Git must supply the entire listing.
+    pub fn start_canonical(root: &Path) -> Result<Self, Error> {
+        if let Some(listing) = Self::start_inner(root, true)? {
+            return Ok(listing);
+        }
+
+        // Only untracked paths are subject to the extra build-directory exclusions.
+        let entries = listed(ls_files(
+            root,
+            &["-t", "--cached", "--others", "--exclude-standard"],
+        )?)?;
+        let mut tracked = Vec::new();
+        let mut others = Vec::new();
+        for mut entry in entries {
+            let Some((tag, _)) = entry.split_once(' ') else {
+                return Err(Error::NotARepository);
+            };
+            let paths = if tag == "?" {
+                &mut others
+            } else {
+                &mut tracked
+            };
+            entry.drain(..tag.len() + 1);
+            paths.push(entry);
+        }
+        Ok(Self {
+            tracked,
+            untracked: Untracked::Collected(others),
+        })
     }
 
     fn start_inner(root: &Path, is_canonical: bool) -> Result<Option<Self>, Error> {
         if LOCATION_SETTINGS
             .iter()
             .any(|setting| env::var_os(setting).is_some())
+            || config_requires_git()
         {
             return Ok(None);
         }
@@ -217,6 +284,7 @@ impl Listing {
         match self.untracked {
             Untracked::Empty => Ok(Vec::new()),
             Untracked::Git(child) => listed(child),
+            Untracked::Collected(paths) => Ok(paths),
         }
     }
 }
@@ -855,6 +923,133 @@ mod tests {
     use std::ffi::OsStr;
 
     use super::*;
+
+    #[test]
+    fn only_remote_config_sections_can_skip_the_git_fallback() {
+        for key in [
+            "http.followRedirects",
+            "credential.https://example.org/git/.helper",
+        ] {
+            assert!(remote_only_key(key), "{key}");
+        }
+        for key in [
+            "core.excludesFile",
+            "core.worktree",
+            "include.path",
+            "extensions.objectFormat",
+            "httpx.proxy",
+            "credential",
+            "http.",
+            "http.bad key",
+            "credential.\n.helper",
+        ] {
+            assert!(!remote_only_key(key), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn config_requires_git_handles_boundary_and_malformed_env() {
+        use std::ffi::OsString;
+
+        let from_pairs = |pairs: &[(&str, &str)]| {
+            let pairs: Vec<(String, OsString)> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), OsString::from(*v)))
+                .collect();
+            config_requires_git_with(|name| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| k == name)
+                    .map(|(_, v)| v.clone())
+            })
+        };
+
+        assert!(!from_pairs(&[]));
+        assert!(!from_pairs(&[("GIT_CONFIG_COUNT", "0")]));
+        assert!(!from_pairs(&[
+            ("GIT_CONFIG_COUNT", "2"),
+            ("GIT_CONFIG_KEY_0", "http.followRedirects"),
+            ("GIT_CONFIG_VALUE_0", "false"),
+            (
+                "GIT_CONFIG_KEY_1",
+                "credential.https://example.org/git/.helper",
+            ),
+            ("GIT_CONFIG_VALUE_1", "store"),
+        ]));
+
+        // Malformed or oversized counts must conservatively defer to Git.
+        for bad_count in ["", "-1", "abc", "65", "999999"] {
+            assert!(
+                from_pairs(&[("GIT_CONFIG_COUNT", bad_count)]),
+                "count={bad_count:?}"
+            );
+        }
+        // Missing key or missing value must defer to Git.
+        assert!(from_pairs(&[
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", "http.proxy"),
+        ]));
+        assert!(from_pairs(&[
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_VALUE_0", "http://127.0.0.1:8080"),
+        ]));
+        // Mixed remote + local section must defer to Git.
+        assert!(from_pairs(&[
+            ("GIT_CONFIG_COUNT", "2"),
+            ("GIT_CONFIG_KEY_0", "http.proxy"),
+            ("GIT_CONFIG_VALUE_0", "http://127.0.0.1:8080"),
+            ("GIT_CONFIG_KEY_1", "core.excludesFile"),
+            ("GIT_CONFIG_VALUE_1", "/tmp/excludes"),
+        ]));
+        // Exact 64 remote-only entries stay on the native fast path.
+        let mut max_remote = vec![("GIT_CONFIG_COUNT".to_owned(), OsString::from("64"))];
+        for i in 0..64 {
+            max_remote.push((format!("GIT_CONFIG_KEY_{i}"), OsString::from("http.proxy")));
+            max_remote.push((format!("GIT_CONFIG_VALUE_{i}"), OsString::from("")));
+        }
+        assert!(!config_requires_git_with(|name| {
+            max_remote
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+        }));
+
+        // Non-UTF8 key must defer to Git; non-UTF8 value on a remote-only key is harmless.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let bad_utf8 = OsStr::from_bytes(b"http.\xff").to_os_string();
+            assert!(config_requires_git_with(|name| match name {
+                "GIT_CONFIG_COUNT" => Some(OsString::from("1")),
+                "GIT_CONFIG_KEY_0" => Some(bad_utf8.clone()),
+                "GIT_CONFIG_VALUE_0" => Some(OsString::from("1")),
+                _ => None,
+            }));
+            assert!(!config_requires_git_with(|name| match name {
+                "GIT_CONFIG_COUNT" => Some(OsString::from("1")),
+                "GIT_CONFIG_KEY_0" => Some(OsString::from("http.proxy")),
+                "GIT_CONFIG_VALUE_0" => Some(bad_utf8.clone()),
+                _ => None,
+            }));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            let bad_utf16 = OsString::from_wide(&[b'h' as u16, b't' as u16, 0xD800]);
+            assert!(config_requires_git_with(|name| match name {
+                "GIT_CONFIG_COUNT" => Some(OsString::from("1")),
+                "GIT_CONFIG_KEY_0" => Some(bad_utf16.clone()),
+                "GIT_CONFIG_VALUE_0" => Some(OsString::from("1")),
+                _ => None,
+            }));
+            assert!(!config_requires_git_with(|name| match name {
+                "GIT_CONFIG_COUNT" => Some(OsString::from("1")),
+                "GIT_CONFIG_KEY_0" => Some(OsString::from("http.proxy")),
+                "GIT_CONFIG_VALUE_0" => Some(bad_utf16.clone()),
+                _ => None,
+            }));
+        }
+    }
 
     fn git(root: &Path, arguments: &[&str]) -> Vec<u8> {
         let output = Command::new("git")

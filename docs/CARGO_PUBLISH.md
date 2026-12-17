@@ -146,7 +146,7 @@ cargo fmt --all -- --check
 make check
 ```
 
-If you changed core Rust code or platform behavior, also run the Linux Podman check from `AGENTS.md` before pushing.
+If you changed core Rust code or platform behavior, also run the locked Linux checks in [AGENTS.md](../AGENTS.md) before pushing. Run them directly on Linux or use Podman from macOS or Windows.
 
 ### 4. Commit and push to GitHub, then wait for CI
 

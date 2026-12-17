@@ -58,7 +58,7 @@ Instructions and engineering invariants for AI agents and contributors working o
 
 ### 4. Performance boundaries
 - Do not add heavy runtime dependencies (no C tree-sitter grammars, no Node/Python runtime calls, no disk index).
-- Keep cold-process (warm OS page cache) CLI latency competitive with raw `ripgrep` (~10 to 55 ms on macOS, ~3 to 35 ms on Linux on the synthetic benchmarks; real-world repos up to 5,000 files typically run ~70 to 190 ms with ~13 to 25 MiB peak RSS depending on file count and identifier vocabulary).
+- Keep cold-process (warm OS page cache) CLI latency competitive with raw `ripgrep` (~10 to 55 ms on macOS, ~26 to 37 ms on the native Linux i5-10210U synthetic baseline, best of 15; real-world repos up to 5,000 files typically run ~70 to 190 ms with ~13 to 25 MiB peak RSS depending on file count and identifier vocabulary).
 - Keep `Workspace` warm queries stat-validated and bit-for-bit identical to cold `gather()`/`rank()`.
 - Benchmark every performance change before and after on real and synthetic repos; discard changes that do not measurably improve latency or memory.
 - Keep `Cargo.toml` release profile (`lto = "fat"`, `codegen-units = 1`, `strip = "symbols"`).
@@ -82,19 +82,39 @@ make release    # Optimized release binary (target/release/wherein)
 make run Q="how does ranking work" ARGS="--agent"
 ```
 
-### Linux verification via Podman (matching Ubuntu CI)
+### Linux verification from Linux, macOS or Windows
 
-Before opening a pull request or cutting a release, verify the exact locked build and tests on Linux:
+Before opening a pull request or cutting a release, verify the locked build and tests on Linux.
+On Linux, run the four Cargo commands below directly from the repository root.
+
+```bash
+cargo test --all-features --locked
+cargo test --no-default-features --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features --locked
+cargo build --release --locked
+```
+
+From macOS or Windows, use [Podman](https://podman.io/docs/installation) for general Linux testing,
+including these pre-PR and release checks. Start the Linux guest with `podman machine start`
+after initial setup. Run this example from the repository root in a POSIX shell, such as Bash
+on macOS or WSL on Windows with Podman configured. Keep native macOS and Windows checks for
+platform-specific behavior.
 
 ```bash
 podman run --rm -v "$(pwd):/src:ro" docker.io/library/rust:1.98-trixie bash -euo pipefail -c '
-  cp -r /src /tmp/wherein && cd /tmp/wherein
+  mkdir /tmp/wherein
+  cd /src && tar --exclude=./target -cf - . | tar -xf - -C /tmp/wherein
+  cd /tmp/wherein
   cargo test --all-features --locked
   cargo test --no-default-features --locked
   RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features --locked
   cargo build --release --locked
 '
 ```
+
+Use native Linux hosts for published Linux performance baselines. Record the CPU, architecture,
+kernel, Rust version, fixture, run count, best and median. Use the default configuration and
+a warm OS page cache. Keep container timings separate from published results.
 
 ---
 
