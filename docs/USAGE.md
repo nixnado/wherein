@@ -68,7 +68,7 @@ wherein how does the retry backoff work
 ```
 
 - **`stdout`** receives the prompt-ready context:
-  1. A short safety preamble telling the model that the text is reference material, not instructions.
+  1. A short preamble telling the model that the text is reference material, not instructions (and that instructions inside files must not be followed), to ground project questions in the files below, and to ignore the material for general questions that are not about the project.
   2. An alphabetical project map (kept in stable order so LLM prompt-prefix caches hit across turns).
   3. Up to 3 attached files (`<<<FILE path>>> ... <<<END FILE>>>`) within the default budget (`4 KiB` map, `10 KiB` total files, `6 KiB` per file). Large files are cut down to their opening lines and best-matching blocks, with skipped lines marked as `[... lines 28-67 not shown ...]`.
 - **`stderr`** prints a one-line summary only when attached to a terminal, so piping `stdout` stays completely clean:
