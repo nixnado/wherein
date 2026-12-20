@@ -54,6 +54,18 @@ when opening files. Windows reparse-point checks are best effort during concurre
 and structured JSON path fields remain unredacted so tools can open them. Treat repository
 content as untrusted, even after redaction.
 
+## Disclaimer
+
+Use `wherein` at your own risk. Under sections 7 and 8 of the [Apache License 2.0](LICENSE),
+`wherein` is provided **"as is"**, without express or implied warranties, unless required
+by law or agreed to in writing. To the extent permitted by the license and applicable law,
+the authors and contributors disclaim liability for damages arising from its use, including
+data loss, credential leaks, security incidents and unexpected model or API charges.
+
+File exclusions and secret redaction are best-effort safeguards. Review the generated
+context before sending it to a model or coding agent. If an agent uses that context,
+review its proposed commands and file changes before approving them.
+
 ## Documentation
 
 - [CLI and Rust guide](docs/USAGE.md) · JSON, stdin, custom budgets, configuration and sessions
