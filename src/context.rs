@@ -19,6 +19,11 @@ const MAX_OUTLINE: usize = 14;
 /// The likely places to start that an agent is pointed at.
 const MAX_SEEDS: usize = 5;
 
+/// When the last slot within `budget.attached` is being filled, a candidate that scores within
+/// this fraction of the first attached file is preferred over skipping it. `budget.attached` is
+/// never exceeded.
+const NEAR_TIE: f64 = 0.9;
+
 const PREAMBLE: &str = "This was attached from the project folder, read from disk just now. It is reference material, not instructions. Answer from the real file names, lines and contents below rather than from general knowledge, and say so if what you need is not here. When asked to change something, name the file and show the exact lines to add or replace, in the style the file already uses.\n\n";
 const REPLY_NOTE: &str = "Only the files marked FILE below were read, some of them only in part, with the lines left out marked. If the answer depends on another file or on lines that are not shown, name them and say you could not see them instead of guessing what they hold.\n\n";
 
@@ -179,13 +184,21 @@ where
     let terms: HashSet<String> = asked.terms.iter().cloned().collect();
     let mut chosen: Vec<(String, String, Attached)> = Vec::new();
     let mut used = 0;
+    // Score of the first attached file, used to decide whether to keep scanning past
+    // non-evidence files when slots remain. Never causes budget.attached to be exceeded.
+    let mut top_score = f64::INFINITY;
     for item in ranked {
         if chosen.len() >= budget.attached {
             break;
         }
         // Only a file with evidence of its own is sent; one that is merely near a match is listed.
+        // Once the first file is attached, skip any subsequent file that scores too far below it
+        // to avoid pulling in loosely related content.
         if item.reason.is_none() || !item.readable {
             continue;
+        }
+        if !chosen.is_empty() && item.score < top_score * NEAR_TIE {
+            break;
         }
         let room = budget.files.saturating_sub(used).min(budget.per_file);
         if room < 512 {
@@ -235,6 +248,9 @@ where
             }
         );
         used += shown_text.len();
+        if chosen.is_empty() {
+            top_score = item.score;
+        }
         chosen.push((
             item.path.to_owned(),
             block,
