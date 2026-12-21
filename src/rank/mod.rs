@@ -183,6 +183,7 @@ pub(crate) fn rank_with_focus(sources: &[Source], question: &Query, focus: &[Str
         let with = files_with as f64;
         ((1.0 + (files - with + 0.5) / (with + 0.5)).ln() / most).clamp(0.0, 1.0)
     };
+    let content_weight = question.content_weight();
     let mut path_rarity = [0.0f64; MAX_TERMS];
     let mut definition_rarity = [0.0f64; MAX_TERMS];
     for term in 0..terms {
@@ -221,7 +222,7 @@ pub(crate) fn rank_with_focus(sources: &[Source], question: &Query, focus: &[Str
         while pmask != 0 {
             let term_index = pmask.trailing_zeros() as usize;
             pmask &= pmask - 1;
-            let weight = PATH_MATCH * path_rarity[term_index];
+            let weight = question.path_weight(term_index, path_rarity[term_index]);
             score += weight;
             if weight >= FIELD_EVIDENCE {
                 consider(weight, Reason::Path(question.terms[term_index].clone()));
@@ -266,7 +267,7 @@ pub(crate) fn rank_with_focus(sources: &[Source], question: &Query, focus: &[Str
                     strongest = Some((part, term));
                 }
             }
-            score += CONTENT_WEIGHT * content;
+            score += content_weight * content;
             if content >= CONTENT_EVIDENCE
                 && let Some((_, term)) = strongest
             {

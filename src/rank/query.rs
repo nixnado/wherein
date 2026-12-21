@@ -174,6 +174,8 @@ pub(crate) struct Query {
     /// The question in lower case, with its links taken out.
     pub lower: String,
     pub terms: Vec<String>,
+    /// Terms used as a receiver in a qualified identifier such as inventory.reserve.
+    receivers: u32,
     /// Bitmasks of query term indices (0..32) matching byte 0, byte 1 and byte 2
     /// case-insensitively. Every query term is at least 3 ASCII bytes long, so ANDing these three
     /// L1-resident tables rejects >99.99% of non-matching words in three instructions.
@@ -200,6 +202,18 @@ impl Query {
             std::borrow::Cow::Borrowed(bounded.as_ref())
         };
         let lower = no_links.to_lowercase();
+
+        let receivers: HashSet<_> = lower
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.')
+            .filter_map(|word| word.trim_matches('.').split_once('.'))
+            .filter(|(left, right)| {
+                left.len() >= 3
+                    && left.as_bytes()[0].is_ascii_alphabetic()
+                    && right.starts_with(|c: char| c.is_ascii_alphabetic())
+                    && !extensions.contains(*right)
+            })
+            .map(|(left, _)| normalized(left))
+            .collect();
 
         struct Candidate {
             term: String,
@@ -267,7 +281,9 @@ impl Query {
             candidates.sort_by(|a, b| {
                 let key = |c: &Candidate| -> (u8, u8, u8, u16, usize) {
                     let is_boiler = CODE_BOILERPLATE.contains(&c.term.as_str());
-                    let tier = if is_boiler {
+                    let tier = if receivers.contains(&c.term) {
+                        4
+                    } else if is_boiler {
                         0
                     } else if c.is_compound && c.term.len() >= 5 {
                         3
@@ -318,7 +334,11 @@ impl Query {
             shortest = shortest.min(bytes.len());
             longest = longest.max(bytes.len());
         }
+        let receivers = terms.iter().enumerate().fold(0u32, |mask, (i, term)| {
+            mask | (u32::from(receivers.contains(term)) << i)
+        });
         Self {
+            receivers,
             lower,
             terms,
             first_mask,
@@ -329,6 +349,25 @@ impl Query {
             prefix_bloom,
             lengths: shortest..=longest,
         }
+    }
+
+    /// Give an explicit namespace in a path comparable weight to a named file.
+    pub(crate) fn path_weight(&self, term: usize, rarity: f64) -> f64 {
+        let base = if self.receivers & (1 << term) != 0 {
+            // A named namespace identifies a group of files, like a focus path.
+            super::NAMED + super::FOCUS_BOOST
+        } else {
+            super::PATH_MATCH
+        };
+        base * rarity
+    }
+
+    /// Limit the accumulated influence of incidental prose around an API name.
+    pub(crate) fn content_weight(&self) -> f64 {
+        if self.receivers == 0 {
+            return super::CONTENT_WEIGHT;
+        }
+        super::CONTENT_WEIGHT / (self.terms.len() as f64 / 4.0).max(1.0).sqrt()
     }
 
     #[inline(always)]

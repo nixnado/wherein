@@ -11,9 +11,9 @@ use crate::{
     Budget, Config, Ranked, Selection,
     context::{self, RankedItem},
     rank::{
-        self, B, CONTENT_EVIDENCE, CONTENT_WEIGHT, DEFINITION_MATCH, EXACT_DEFINITION,
-        FIELD_EVIDENCE, FOCUS_BOOST, K1, MAX_TERMS, NAMED, NAMED_BY_FILE_NAME, PATH_MATCH, Query,
-        Reason, Scratch, hits, in_focus, is_doc_path, is_noisy_test_def_name, mentions,
+        self, B, CONTENT_EVIDENCE, DEFINITION_MATCH, EXACT_DEFINITION, FIELD_EVIDENCE, FOCUS_BOOST,
+        K1, MAX_TERMS, NAMED, NAMED_BY_FILE_NAME, PATH_MATCH, Query, Reason, Scratch, hits,
+        in_focus, is_doc_path, is_noisy_test_def_name, mentions,
     },
 };
 
@@ -344,6 +344,7 @@ impl InvertedIndex {
             let with = files_with as f64;
             ((1.0 + (files_f - with + 0.5) / (with + 0.5)).ln() / most).clamp(0.0, 1.0)
         };
+        let content_weight = query.content_weight();
         let mut path_rarity = [0.0f64; MAX_TERMS];
         let mut definition_rarity = [0.0f64; MAX_TERMS];
         for t in 0..terms_len {
@@ -365,7 +366,7 @@ impl InvertedIndex {
             while pmask != 0 {
                 let t = pmask.trailing_zeros() as usize;
                 pmask &= pmask - 1;
-                score += PATH_MATCH * path_rarity[t];
+                score += query.path_weight(t, path_rarity[t]);
             }
             let mut dmask = cand.def_any_mask;
             while dmask != 0 {
@@ -391,7 +392,7 @@ impl InvertedIndex {
                         / (frequency + K1 * (1.0 - B + B * length / average));
                     content += part;
                 }
-                score += CONTENT_WEIGHT * content;
+                score += content_weight * content;
             }
             if !focus.is_empty() && in_focus(base.path(doc_id), focus) {
                 score += FOCUS_BOOST;
@@ -434,7 +435,7 @@ impl InvertedIndex {
             while pmask != 0 {
                 let t = pmask.trailing_zeros() as usize;
                 pmask &= pmask - 1;
-                let weight = PATH_MATCH * path_rarity[t];
+                let weight = query.path_weight(t, path_rarity[t]);
                 score += weight;
                 if weight >= FIELD_EVIDENCE {
                     consider(weight, Reason::Path(query.terms[t].clone()));
@@ -476,7 +477,7 @@ impl InvertedIndex {
                         strongest = Some((part, t));
                     }
                 }
-                score += CONTENT_WEIGHT * content;
+                score += content_weight * content;
                 if content >= CONTENT_EVIDENCE
                     && let Some((_, t)) = strongest
                 {
@@ -1447,7 +1448,7 @@ fn reconstruct_base_reason<'a>(
     while pmask != 0 {
         let t = pmask.trailing_zeros() as usize;
         pmask &= pmask - 1;
-        let weight = PATH_MATCH * path_rarity[t];
+        let weight = query.path_weight(t, path_rarity[t]);
         if weight >= FIELD_EVIDENCE {
             consider(weight, Reason::Path(query.terms[t].clone()));
         }

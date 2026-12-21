@@ -29,6 +29,8 @@ In this repository, the results include `src/redact/mod.rs (defines secrets)` an
 The default budget allows 4 KiB for the map and 10 KiB of file content, up to 6 KiB per file.
 For repeated queries, use `wherein serve --stdio` or Rust’s `Workspace` to reuse an in-memory index.
 
+For requests such as `inventory.reserve`, ranking gives extra weight to paths matching the namespace and reduces the influence of surrounding prose in long requests. Links and known file extensions are excluded from this signal. The same rules apply to one-off and cached queries.
+
 ## Performance
 
 Median time for a fresh CLI process across 15 runs on native Linux x86-64 (Intel Core

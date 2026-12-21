@@ -494,3 +494,38 @@ fn large_repo_ask_map_summarizes_folders_deterministically() {
     assert!(map_a.contains("crates/svc_00/src/ (10 files:"), "{map_a}");
     assert!(map_a.contains("crates/svc_24/src/ (10 files:"), "{map_a}");
 }
+
+#[test]
+fn qualified_action_outweighs_incidental_task_instructions() {
+    let directory = project(&[
+        ("components/inventory/entity.py", "class Inventory: pass"),
+        ("components/inventory/services.py", "def reserve(): pass"),
+        (
+            "components/network/commands.py",
+            "install commands summary brief keep missing invalid input preserve existing actions targeted reads shell commands",
+        ),
+        ("README.md", "quick start"),
+    ]);
+    let task = "Implement inventory.reserve. Preserve existing actions. Reject invalid input and missing values. Use targeted reads, no shell commands or installs. Keep the summary brief.";
+    let ranked = wherein::rank(directory.path(), Files::Git, task).unwrap();
+    assert!(
+        ranked[0].path.starts_with("components/inventory/"),
+        "{ranked:?}"
+    );
+    let mut cached = wherein::Workspace::open(directory.path()).unwrap();
+    let cold = gather(directory.path(), task, Budget::AGENT).unwrap();
+    assert!(cold.map_bytes() <= Budget::AGENT.map);
+    assert_eq!(
+        cold.text().matches("its path matches").count(),
+        cold.seeds()
+            .iter()
+            .filter(|seed| seed.reason.starts_with("its path matches"))
+            .count()
+    );
+    for _ in 0..2 {
+        let warm = cached
+            .gather_focused(Files::Git, task, &[], Budget::AGENT)
+            .unwrap();
+        assert_eq!(cold.text(), warm.text());
+    }
+}

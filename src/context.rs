@@ -143,7 +143,7 @@ where
             ranked,
             tail_paths,
             outlined,
-            budget.map,
+            budget.map.saturating_sub(text.len()),
             omitted_files,
             config,
             |path| {
@@ -169,22 +169,6 @@ where
             })
             .take(MAX_SEEDS)
             .collect();
-        if !seeds.is_empty() {
-            let lines: Vec<String> = seeds
-                .iter()
-                .map(|seed| {
-                    format!(
-                        "{} ({})",
-                        clean_inline_with(&seed.path, config),
-                        seed.reason
-                    )
-                })
-                .collect();
-            text.push_str(&format!(
-                "\nLikely places to start, best first. This is a guess from names and words, not a reading of the code: check them, and search further when they do not fit.\n{}\n",
-                lines.join("\n")
-            ));
-        }
     }
     let map_bytes = text.len();
 
@@ -274,7 +258,7 @@ where
 
 fn map_header(total_files: usize, omitted_files: usize, outlined: usize) -> String {
     let suffix = if outlined > 0 {
-        " Most relevant to the question first, then what the most relevant files define and the line each starts on."
+        " Ranked guesses first, then definitions by line."
     } else {
         ""
     };
@@ -382,11 +366,24 @@ where
     let mut text = map_header(total_files, omitted_files, outlined);
     let paths_limit = budget * 2 / 5;
     let mut listed = 0;
+    let mut reasons = 0;
     for path in ranked.iter().map(|item| item.path).chain(tail_paths()) {
         if text.len() + path.len() + 1 > paths_limit {
             break;
         }
         text.push_str(path);
+        // Keep reasons next to ranked paths instead of repeating the paths after the outlines.
+        if reasons < MAX_SEEDS
+            && let Some(reason) = ranked.get(listed).and_then(|item| item.reason)
+        {
+            reasons += 1;
+            let reason = clean_inline_with(&reason.describe_with(config), config);
+            if text.len() + reason.len() + 5 <= paths_limit {
+                text.push_str("\n  (");
+                text.push_str(&reason);
+                text.push(')');
+            }
+        }
         text.push('\n');
         listed += 1;
     }
