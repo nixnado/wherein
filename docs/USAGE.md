@@ -85,8 +85,8 @@ wherein --agent how does the retry backoff work
 ```
 
 - Orders the project map by relevance (best matches first).
-- Includes outlines (function, type, and section line numbers) for the top matching files.
-- Lists up to 5 "Likely places to start" with stated reasons (for example, `defines round_refund_cents` or `mentions "backoff"`).
+- Shows up to 5 reasons beneath matching paths when space permits, such as `defines round_refund_cents` or `mentions "backoff"`.
+- Includes definition names and line numbers for top matches. When all paths fit and at least one readable match exceeds 8 KiB, only those larger matches get outlines.
 - Attaches zero file contents, keeping prompt tokens low.
 
 #### 3. Ranked list mode (`--list`)
