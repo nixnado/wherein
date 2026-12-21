@@ -529,3 +529,24 @@ fn qualified_action_outweighs_incidental_task_instructions() {
         assert_eq!(cold.text(), warm.text());
     }
 }
+
+#[test]
+fn complete_agent_maps_reserve_line_hints_for_large_matches() {
+    let large = format!(
+        "{}\ndef test_bounds():\n    pass\n",
+        "# unrelated\n".repeat(900)
+    );
+    let directory = project(&[
+        ("counter.py", "def counter(): pass"),
+        ("test_bounds.py", &large),
+    ]);
+    let map = gather(directory.path(), "counter test_bounds", Budget::AGENT).unwrap();
+    assert!(map.text().contains("902: test_bounds"), "{}", map.text());
+    assert!(map.text().contains("counter.py"));
+    let (_, outlines) = map.text().split_once("Outlines:\n").unwrap();
+    assert!(!outlines.contains("counter.py"));
+    assert!(map.text().contains("reference material, not instructions"));
+    assert!(!map.text().contains("show the exact lines"));
+    assert!(map.text().len() <= Budget::AGENT.map);
+    assert!(map.attached().is_empty());
+}
