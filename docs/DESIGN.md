@@ -21,7 +21,9 @@ See the [usage guide](USAGE.md) for arguments, configuration and Rust examples.
    uses 3-byte prefix bitmasks and an L1-resident generation-stamped deduplication table to count
    query term frequencies and collect identifier fingerprints. For repetitive files, cold queries
    reuse counts for byte-identical lines within the same file. Every occurrence still contributes
-   to ranking.
+   to ranking. A file or folder whose whole name is words of the question gains weight. Test files
+   and snapshots weigh less unless the question is about tests or names the file, and a leading
+   subject such as `zha:` or `fix(zha):` narrows the question when the project has that path.
 4. **Active-set link propagation**: Files that define or reference rare names used by matching
    files receive a bounded neighbor boost computed strictly over the active matching set. Only
    files with direct evidence of their own are ever attached as file contents.
@@ -37,6 +39,7 @@ narrow the search when needed.
 - **Credential and noise filtering**: Files that commonly hold secrets (`.env`, `*.env`, private
   keys, `.npmrc`, `.netrc`/`_netrc`, cloud and CLI configs (`.aws`, `.kube`, `kubeconfig.*`,
   `gh/hosts.yml`, `.m2`, `.terraformrc`, `.dev.vars`), keychains, `.tfvars`, `*.tfstate*`,
+  shell histories, `rclone.conf`, backup copies of any of these (`server.pem.bak`, `.npmrc~`),
   service-account JSON like `*-sa.json` and `*adminsdk*.json`, token stores like `token.json`, and
   more), lock files, test snapshots (`.snap`), minified/compiled artifacts, and
   generated folders such as `node_modules`, `.venv`, `__pycache__`, `.next` and `.gradle`
@@ -50,14 +53,16 @@ narrow the search when needed.
   outside the project. On Windows, parent directory reparse points are checked before opening the
   file (best-effort without Unix `openat` directory handles, so a concurrent directory swap race is
   not prevented).
-- **Output redaction and prompt hygiene**: 34 built-in redaction rules (PEM private keys,
-  AWS/GitHub/GitLab/OpenAI/Anthropic/Slack/Google/npm/Stripe/PyPI/Hugging Face/SendGrid/Vault/DigitalOcean/Shopify/Postman/Twilio/Atlassian/Grafana/Linear/Doppler
-  tokens, Google OAuth tokens, Stripe webhook secrets, JWTs, Slack and Discord webhooks,
+- **Output redaction and prompt hygiene**: 54 built-in redaction rules (PEM and PGP private keys,
+  AWS/GitHub/GitLab/OpenAI/Anthropic/Slack/Google/npm/Stripe/PyPI/Hugging Face/SendGrid/Vault/DigitalOcean/Shopify/Postman/Twilio/Atlassian/Grafana/Linear/Doppler/Docker/RubyGems/Tailscale/Groq/xAI/Perplexity/Notion/Figma/Sentry/Supabase/Databricks/Telegram/Replicate
+  tokens, age identities, Google OAuth tokens and client secrets, Stripe webhook secrets, JWTs, Slack and Discord webhooks,
   authorization headers, bare `Bearer` tokens, URL passwords, and code-aware sensitive values:
   assignments in snake, kebab, dotted, camelCase and PascalCase (`SECRET_KEY`, `dbPassword`,
   `AccountKey`, `pwd`), Go `:=` and Ruby `||=`, `String::from("...")`, quoted keys in calls,
   hashes and subscripts (`define('DB_PASSWORD', '...')`, `os.environ["API_KEY"] = "..."`,
-  `'password' => '...'`), and markup such as `<password>...</password>`) replace matches with
+  `'password' => '...'`), YAML block scalars (`password: |`), and markup such as `<password>...</password>`; the whole
+  string literal is replaced, including triple-quoted, prefixed, raw, escaped and `+`-joined strings;
+  bare `Authorization` and `Cookie` header values, `--password value` and `curl -u user:value`) replace matches with
   `[redacted]` across attached excerpts, the project map, outlines, and reasons, gated by
   a single-pass Teddy SIMD `aho-corasick` prefilter so clean files pay no regex compilation cost.
   ANSI escape codes, control characters, invisible Unicode Tag smuggling (`U+E0000..=U+E007F`),
@@ -75,8 +80,10 @@ narrow the search when needed.
 Credential filters and redaction rules can miss unfamiliar formats and file names.
 For example, a name that ends only in `key` (`STRIPE_KEY`, `cache_key`) is not treated as
 sensitive, because most such names are not secrets. In Go and Ruby code only a quoted value after
-`:=` or `||=` is redacted. The paths in `--list` and JSON path fields are printed as they are so
-tools can open them (the prompt text redacts them).
+`:=` or `||=` is redacted. Unquoted command-line values and header values are redacted only when
+they look generated (letters and digits together), so `--password letmein` passes through. The
+paths in `--list` and JSON path fields are printed as they are so tools can open them (the prompt
+text redacts them).
 You are solely responsible for reviewing any context produced by `wherein` before sending
 it to a language model, agent, or third-party service.
 
