@@ -42,6 +42,10 @@ pub(crate) const FOCUS_BOOST: f64 = 15.0;
 /// What a path or definition match must add to count as evidence on its own.
 pub(crate) const FIELD_EVIDENCE: f64 = 2.0;
 pub(crate) const CONTENT_WEIGHT: f64 = 2.0;
+/// What a test file's evidence counts for when the question is not about tests.
+pub(crate) const TEST_WEIGHT: f64 = 0.75;
+/// What a generated snapshot's evidence counts for when the question is not about tests.
+pub(crate) const SNAPSHOT_WEIGHT: f64 = 0.4;
 /// Text alone must score this well, with BM25, to count as evidence. A rare word found once in a
 /// project of hundreds of files passes; a common word, or any word in a project of a few files,
 /// does not.
@@ -183,7 +187,7 @@ pub(crate) fn rank_with_focus(sources: &[Source], question: &Query, focus: &[Str
         let with = files_with as f64;
         ((1.0 + (files - with + 0.5) / (with + 0.5)).ln() / most).clamp(0.0, 1.0)
     };
-    let content_weight = question.content_weight();
+    let content_weight = question.content_weight(&path_count);
     let mut path_rarity = [0.0f64; MAX_TERMS];
     let mut definition_rarity = [0.0f64; MAX_TERMS];
     for term in 0..terms {
@@ -211,10 +215,13 @@ pub(crate) fn rank_with_focus(sources: &[Source], question: &Query, focus: &[Str
                 best = Some((weight, why));
             }
         };
+        let mut named = false;
         if question.lower.contains(path_lower.as_str()) {
+            named = true;
             score += NAMED;
             consider(NAMED, Reason::Named);
         } else if mentions(&question.lower, file_name) {
+            named = true;
             score += NAMED_BY_FILE_NAME;
             consider(NAMED_BY_FILE_NAME, Reason::Named);
         }
@@ -277,6 +284,7 @@ pub(crate) fn rank_with_focus(sources: &[Source], question: &Query, focus: &[Str
                 );
             }
         }
+        score = question.path_prior(&source.path, named, score);
         if !focus.is_empty() && in_focus(&source.path, focus) {
             score += FOCUS_BOOST;
         }
@@ -607,6 +615,94 @@ Why does DirCursor fail when round_refund_cents runs under retry_backoff?
             let mut actual = Vec::new();
             each_hyphenated(sample, |phrase| actual.push(phrase));
             assert_eq!(actual, expected, "{sample:?}");
+        }
+    }
+
+    #[test]
+    fn test_files_are_recognised_by_the_conventions_of_each_language() {
+        for path in [
+            "tests/a.py",
+            "pkg/test_purge.py",
+            "pkg/purge_test.go",
+            "spec/models/user_spec.rb",
+            "web/button.test.tsx",
+            "web/__tests__/button.tsx",
+            "src/main/InvoiceTest.java",
+            "src/InvoiceTests.swift",
+            "src/InvoiceSpec.scala",
+            "app/src/androidTest/kotlin/Login.kt",
+            "Billing.Tests/Invoice.cs",
+            "BillingUITests/Login.swift",
+        ] {
+            assert!(query::is_test_path(path), "{path}");
+        }
+        for path in [
+            "src/contest.rs",
+            "src/Contest.java",
+            "src/latest/plan.rs",
+            "src/attest_key.rs",
+            "src/testament.py",
+            "src/Protest/March.java",
+            "src/inspect.rs",
+        ] {
+            assert!(!query::is_test_path(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_file_the_question_names_keeps_its_full_weight() {
+        let query = Query::new("fix the rounding in InvoiceTest.java", &HashSet::new());
+        assert_eq!(query.path_prior("src/InvoiceTest.java", true, 60.0), 60.0);
+        assert!(query.path_prior("src/InvoiceTest.java", false, 60.0) < 60.0);
+        assert_eq!(query.path_prior("src/other.java", false, 0.0), 0.0);
+    }
+
+    #[test]
+    fn a_file_name_gains_the_same_in_snake_kebab_and_camel_case() {
+        let query = Query::new("why does the device trigger not fire", &HashSet::new());
+        for path in [
+            "a/device_trigger.py",
+            "a/device-trigger.ts",
+            "a/DeviceTrigger.java",
+            "a/deviceTriggers.js",
+        ] {
+            assert_eq!(
+                query.path_prior(path, false, 1.0),
+                1.0 + 2.0 * PATH_MATCH,
+                "{path}"
+            );
+        }
+        for path in [
+            "a/trigger_device.py",
+            "a/device_trigger_store.py",
+            "a/main.py",
+        ] {
+            assert_eq!(query.path_prior(path, false, 1.0), 1.0, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_subject_narrows_content_only_when_the_project_has_that_part() {
+        let extensions = HashSet::new();
+        let text = "battery voltage reading missing from the hallway climate card";
+        for subject in ["shelly: ", "fix(shelly): ", "feat(shelly)!: ", "shelly!: "] {
+            let query = Query::new(&format!("{subject}{text}"), &extensions);
+            let term = query.terms.iter().position(|t| t == "shelly").unwrap();
+            let mut in_paths = [0usize; MAX_TERMS];
+            assert_eq!(query.content_weight(&in_paths), CONTENT_WEIGHT, "{subject}");
+            in_paths[term] = 1;
+            assert!(
+                query.content_weight(&in_paths) < CONTENT_WEIGHT,
+                "{subject}"
+            );
+        }
+        for plain in ["https://x.test/a", "fix: ", "note: ", "see a b: "] {
+            let query = Query::new(&format!("{plain}{text}"), &extensions);
+            assert_eq!(
+                query.content_weight(&[1; MAX_TERMS]),
+                CONTENT_WEIGHT,
+                "{plain}"
+            );
         }
     }
 }

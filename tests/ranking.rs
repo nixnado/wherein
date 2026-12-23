@@ -550,3 +550,201 @@ fn complete_agent_maps_reserve_line_hints_for_large_matches() {
     assert!(map.text().len() <= Budget::AGENT.map);
     assert!(map.attached().is_empty());
 }
+
+/// A small project shaped like a large integration repository: each component has source files,
+/// tests that mention the same words far more often, and a generated snapshot.
+fn components_project() -> tempfile::TempDir {
+    let purge_heavy = "purge database lock purge purge purge\n".repeat(40);
+    project(&[
+        (
+            "homeassistant/components/recorder/purge.py",
+            "def purge_old_data(session):\n    \"\"\"Purge rows while holding the database lock.\"\"\"\n",
+        ),
+        (
+            "homeassistant/components/recorder/core.py",
+            "class Recorder:\n    def run(self): pass\n",
+        ),
+        (
+            "tests/components/recorder/test_purge.py",
+            purge_heavy.as_str(),
+        ),
+        (
+            "tests/components/recorder/test_init.py",
+            purge_heavy.as_str(),
+        ),
+        (
+            "homeassistant/components/zha/device_trigger.py",
+            "async def async_get_triggers(hass, device_id): pass\n",
+        ),
+        (
+            "homeassistant/components/deconz/device_trigger.py",
+            &"remote button double press remote button double press\n".repeat(30),
+        ),
+        (
+            "homeassistant/components/shelly/sensor.py",
+            "class ShellySensor:\n    voltage = None\n",
+        ),
+        (
+            "tests/components/shelly/snapshots/test_sensor.ambr",
+            &"shelly sensor voltage shelly sensor voltage\n".repeat(50),
+        ),
+        (
+            "tests/components/shelly/test_sensor.py",
+            &"def test_shelly_sensor_voltage(): pass\n".repeat(20),
+        ),
+    ])
+}
+
+fn ranked_paths(root: &Path, question: &str) -> Vec<String> {
+    let cold: Vec<String> = wherein::rank(root, Files::Git, question)
+        .unwrap()
+        .into_iter()
+        .map(|ranked| ranked.path)
+        .collect();
+    let mut workspace = wherein::Workspace::open(root).unwrap();
+    for _ in 0..2 {
+        let warm: Vec<String> = workspace
+            .rank(Files::Git, question)
+            .unwrap()
+            .into_iter()
+            .map(|ranked| ranked.path)
+            .collect();
+        assert_eq!(cold, warm, "the cached index ranks like a cold scan");
+    }
+    cold
+}
+
+#[test]
+fn a_file_named_by_the_question_comes_before_tests_that_repeat_its_words() {
+    let directory = components_project();
+    let ranked = ranked_paths(
+        directory.path(),
+        "Why does the recorder purge job lock the database",
+    );
+    assert_eq!(
+        ranked[0], "homeassistant/components/recorder/purge.py",
+        "{ranked:?}"
+    );
+}
+
+#[test]
+fn source_comes_before_its_tests_and_snapshots_unless_the_question_is_about_tests() {
+    let directory = components_project();
+    let ranked = ranked_paths(
+        directory.path(),
+        "Add a new sensor for battery voltage to the shelly integration",
+    );
+    assert_eq!(
+        ranked[0], "homeassistant/components/shelly/sensor.py",
+        "{ranked:?}"
+    );
+
+    let ranked = ranked_paths(
+        directory.path(),
+        "the shelly sensor tests fail with a snapshot mismatch",
+    );
+    assert!(
+        ranked[..2]
+            .iter()
+            .all(|path| path.starts_with("tests/components/shelly/")),
+        "{ranked:?}"
+    );
+}
+
+#[test]
+fn a_commit_style_subject_narrows_the_question_to_that_part() {
+    let directory = components_project();
+    for question in [
+        "zha: device trigger for remote button double press is not firing",
+        "fix(zha): device trigger for remote button double press is not firing",
+    ] {
+        let ranked = ranked_paths(directory.path(), question);
+        assert_eq!(
+            ranked[0], "homeassistant/components/zha/device_trigger.py",
+            "{question}: {ranked:?}"
+        );
+    }
+    let ranked = ranked_paths(
+        directory.path(),
+        "fix: device trigger for remote button double press is not firing",
+    );
+    assert_eq!(
+        ranked[0], "homeassistant/components/deconz/device_trigger.py",
+        "a commit kind is not a part of the project: {ranked:?}"
+    );
+}
+
+#[test]
+fn camel_case_source_comes_before_its_tests_unless_the_question_names_them() {
+    let heavy = "invoice rounding invoice rounding\n".repeat(40);
+    let directory = project(&[
+        (
+            "billing/src/InvoiceRounding.java",
+            "class InvoiceRounding { int cents; }\n",
+        ),
+        ("billing/src/InvoiceRoundingTest.java", heavy.as_str()),
+        ("billing/src/Ledger.java", "class Ledger {}\n"),
+    ]);
+    let ranked = ranked_paths(directory.path(), "why is invoice rounding wrong");
+    assert_eq!(ranked[0], "billing/src/InvoiceRounding.java", "{ranked:?}");
+    let ranked = ranked_paths(directory.path(), "update InvoiceRoundingTest.java");
+    assert_eq!(
+        ranked[0], "billing/src/InvoiceRoundingTest.java",
+        "{ranked:?}"
+    );
+}
+
+#[test]
+fn an_error_name_before_a_colon_does_not_weaken_the_rest_of_the_question() {
+    let directory = components_project();
+    let question = "remote button double press never reaches the hallway automation";
+    let score = |question: &str| {
+        wherein::rank(directory.path(), Files::Git, question)
+            .unwrap()
+            .into_iter()
+            .find(|ranked| ranked.path == "homeassistant/components/deconz/device_trigger.py")
+            .unwrap()
+            .score
+    };
+    let plain = score(question);
+    let with_error = score(&format!("KeyError: {question}"));
+    assert!(with_error >= plain, "{with_error} < {plain}");
+}
+
+#[test]
+fn a_named_test_file_under_a_named_namespace_ranks_the_same_cold_warm_and_edited() {
+    let directory = project(&[
+        ("inventory/ReserveTest.java", "class ReserveTest {}\n"),
+        ("inventory/Reserve.java", "class Reserve {}\n"),
+        ("inventory/__Snapshots__/reserve.txt", "inventory reserve\n"),
+        ("shop/cart.py", "def cart(): return inventory\n"),
+    ]);
+    git(directory.path(), &["add", "."]);
+    let question = "does inventory.reserve pass in ReserveTest.java";
+    let named = "why does inventory.reserve differ from reservetest.java";
+    let score = |ranked: &[wherein::Ranked], path: &str| {
+        ranked
+            .iter()
+            .find(|entry| entry.path == path)
+            .map(|entry| entry.score)
+            .unwrap()
+    };
+    let mut workspace = wherein::Workspace::open(directory.path()).unwrap();
+    for text in [
+        "class ReserveTest {}\n",
+        "class ReserveTest { int edited; }\n",
+    ] {
+        fs::write(directory.path().join("inventory/ReserveTest.java"), text).unwrap();
+        for question in [question, named] {
+            let cold = wherein::rank(directory.path(), Files::Git, question).unwrap();
+            let warm = workspace.rank(Files::Git, question).unwrap();
+            assert_eq!(cold, warm, "{question}");
+            assert_eq!(cold[0].path, "inventory/ReserveTest.java", "{cold:?}");
+            assert!(
+                score(&cold, "inventory/Reserve.java")
+                    > score(&cold, "inventory/__Snapshots__/reserve.txt"),
+                "{cold:?}"
+            );
+        }
+    }
+}
