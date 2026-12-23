@@ -119,6 +119,29 @@ fn is_code_or_doc_extension(ext: &str) -> bool {
 
 #[inline]
 fn is_credential_name(name: &str) -> bool {
+    names_a_credential(name) || {
+        let original = without_backup_suffix(name);
+        original.len() < name.len() && names_a_credential(original)
+    }
+}
+
+/// The name of the file that `name` is a backup copy of, as an editor or a person leaves beside
+/// the original: `server.pem` for `server.pem.bak`, `server.pem~` or `.server.pem.swp`.
+fn without_backup_suffix(name: &str) -> &str {
+    const SUFFIXES: &[&str] = &[
+        ".bak", ".backup", ".old", ".orig", ".save", ".swp", ".tmp", "~",
+    ];
+    let mut original = name;
+    while let Some(shorter) = SUFFIXES
+        .iter()
+        .find_map(|suffix| original.strip_suffix(suffix))
+    {
+        original = shorter;
+    }
+    original
+}
+
+fn names_a_credential(name: &str) -> bool {
     if name.starts_with(".env")
         || name.ends_with(".env")
         || name.starts_with("id_rsa")
@@ -151,10 +174,13 @@ fn is_credential_name(name: &str) -> bool {
             | "terraform.rc"
             | ".sentryclirc"
             | ".databrickscfg"
-    ) || (name.starts_with("kubeconfig.")
-        && !name
-            .rsplit_once('.')
-            .is_some_and(|(_, ext)| is_code_or_doc_extension(ext)))
+            | ".vault_pass"
+            | "rclone.conf"
+    ) || (name.starts_with('.') && name.ends_with("_history"))
+        || (name.starts_with("kubeconfig.")
+            && !name
+                .rsplit_once('.')
+                .is_some_and(|(_, ext)| is_code_or_doc_extension(ext)))
     {
         return true;
     }
@@ -328,7 +354,8 @@ fn is_generated_name(name: &str) -> bool {
 /// Credential files that only their folder identifies, such as the GitHub CLI's `gh/hosts.yml`.
 #[inline]
 fn is_credential_path(lower: &str) -> bool {
-    lower == "gh/hosts.yml" || lower.ends_with("/gh/hosts.yml")
+    let original = without_backup_suffix(lower);
+    original == "gh/hosts.yml" || original.ends_with("/gh/hosts.yml")
 }
 
 fn credential_like_lower(lower: &str) -> bool {
@@ -598,6 +625,20 @@ mod tests {
             "secrets/api_key.txt",
             "github-token.txt",
             "ci/deploy_token.yml",
+            // Backup copies an editor or a person leaves beside the original.
+            "app.key.bak",
+            "tls/server.pem.old",
+            "tls/server.pem~",
+            ".npmrc.bak",
+            ".netrc.orig",
+            "home/.pgpass.bak.old",
+            "tls/.server.key.swp",
+            ".config/gh/hosts.yml.bak",
+            // Shell and database client histories, which hold typed passwords.
+            ".bash_history",
+            "home/.psql_history",
+            "rclone.conf",
+            "ansible/.vault_pass",
         ] {
             assert!(credential_like(secret), "{secret}");
         }
@@ -621,6 +662,13 @@ mod tests {
             "config/application-prod.yml",
             "build/settings.xml",
             "src/gh/hosts.rs",
+            "src/main.rs.bak",
+            "docs/notes.md~",
+            "src/shell_history.rs",
+            "docs/order_history",
+            "src/rclone.go",
+            ".bak",
+            "~",
         ] {
             assert!(!credential_like(ordinary), "{ordinary}");
         }

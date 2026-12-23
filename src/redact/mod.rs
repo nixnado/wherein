@@ -17,19 +17,36 @@ use aho_corasick::AhoCorasick;
 use regex::Regex;
 
 use scanners::{
-    each_bare_bearer, each_markup_secret, each_quoted_key_value, each_sensitive_assignment,
+    each_bare_bearer, each_curl_password, each_flag_secret, each_header_secret, each_markup_secret,
+    each_quoted_key_value, each_sensitive_assignment, each_yaml_block_secret,
     may_match_auth_header, may_match_twilio_sk, may_match_url_password, may_match_word_prefix,
-    may_match_xox, redact_bare_bearer, redact_sensitive_assignments, replace_spans,
+    may_match_xox, replace_spans,
 };
 
 pub(crate) const MARK: &str = "[redacted]";
 const MARK_KEEP_1: &str = "${1}[redacted]";
 const MARK_KEEP_2: &str = "${1}[redacted]${2}";
 
+/// Reference grammar for a string literal in the languages projects are written in: JSON held in a
+/// string, Rust raw strings (here up to `##`), triple-quoted strings, and quoted strings with an
+/// optional prefix, whose escaped or doubled quotes do not close them unless nothing else does.
+macro_rules! string_literal {
+    () => {
+        concat!(
+            r#"\\"[^"\n]*"|\\'[^'\n]*'"#,
+            r###"|[BbCc]?[Rr](?s:#".*?(?:"#|\z)|##".*?(?:"##|\z))"###,
+            r#"|(?:[BbCcFfLlNnRrUu@$#]|[BbCcFf][Rr]|[Rr][BbFf]|[Uu]8|\$@|@\$)?"#,
+            r#"(?:(?s:""".*?(?:"""|\z)|'''.*?(?:'''|\z))"#,
+            r#"|"(?:\\[^\n]|""|[^"\\\n])*"|"[^"\n]*""#,
+            r#"|'(?:\\[^\n]|''|[^'\\\n])*'|'[^'\n]*')"#,
+        )
+    };
+}
+
 const PATTERNS: &[&str] = &[
     // 0: A private key, through its end line or, for output that was cut off, to the end.
     // Non-greedy `*?` ensures two private keys in one file do not swallow code between them.
-    r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)",
+    r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\z)",
     // 1..10: Cloud, source-host, AI, and package tokens with fixed prefixes (greedy token bodies
     // so the entire secret is replaced rather than leaving a trailing suffix exposed).
     r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
@@ -44,9 +61,10 @@ const PATTERNS: &[&str] = &[
     // 10: A signed web token: three long base64url parts, the first starting with a JSON brace.
     r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b",
     // 11: The credential of an Authorization header, keeping the header and its scheme.
-    r#"(?i)((?-u:\b)authorization["']?\s*[:=]\s*["']?(?:bearer|basic|token)\s+)[^\s"']+"#,
-    // 12: A password in a URL, keeping the user and host.
-    r"(?i)((?-u:\b[a-z][a-z0-9+.-]*)://[^\s/:@]+:)[^\s/@]+(@)",
+    r#"(?i)((?-u:\b)authorization["']?\s*[:=]\s*["']?(?:bearer|basic|token|apikey)\s+)[^\s"']+"#,
+    // 12: A password in a URL, keeping the user, which may be empty, and the host. The password may
+    // hold an unescaped `@`.
+    r#"(?i)((?-u:\b[a-z][a-z0-9+.-]*)://[^\s/:@]*:)[^\s/@]+(?:@[^\s/@"'`<>,;)\]?\x23]+)*(@)"#,
     // 13..22: Additional high-signal provider tokens and webhook URLs.
     r"\bpypi-[A-Za-z0-9_-]{50,}\b",
     r"\bhf_[A-Za-z0-9]{20,}\b",
@@ -69,16 +87,41 @@ const PATTERNS: &[&str] = &[
     r"\b(?:glsa_[A-Za-z0-9]{32}_[A-Fa-f0-9]{8}|glc_[A-Za-z0-9+/]{32,}={0,2})",
     r"\blin_(?:api|oauth)_[A-Za-z0-9]{32,}\b",
     r"\bdp\.(?:st|ct|sa|scim|audit|pt)\.[A-Za-z0-9_.-]{40,}",
-    // 30: A bare `Bearer <token>` outside an `Authorization:` header. The zero-regex scanner
+    // 30..42: Other GitLab tokens, age identities, Docker Hub, RubyGems, Tailscale, Groq, xAI, Google
+    // OAuth client secrets, Notion, Figma, Sentry, Supabase, and Perplexity.
+    r"\bgl(?:agent|cbt|dt|ffct|ft|imt|oas|ptt|rt|soat)-[A-Za-z0-9_.-]{20,}",
+    r"\bAGE-SECRET-KEY-1[0-9A-Z]{50,}",
+    r"\bdckr_[op]at_[A-Za-z0-9_-]{24,}",
+    r"\brubygems_[a-f0-9]{48}",
+    r"\btskey-[a-z]+-[A-Za-z0-9]+-[A-Za-z0-9]{20,}",
+    r"\bgsk_[A-Za-z0-9]{40,}",
+    r"\bxai-[A-Za-z0-9]{60,}",
+    r"\bGOCSPX-[A-Za-z0-9_-]{24,}",
+    r"\bntn_[A-Za-z0-9]{40,}",
+    r"\bfigd_[A-Za-z0-9_-]{40,}",
+    r"\bsntrys_[A-Za-z0-9+/=_-]{40,}",
+    r"\bsbp_[a-f0-9]{40}",
+    r"\bpplx-[A-Za-z0-9]{40,}",
+    // 43..46: Databricks, Telegram bot, and Replicate tokens.
+    r"\bdapi[a-f0-9]{32}",
+    r"\b[0-9]{8,10}:AA[A-Za-z0-9_-]{33}",
+    r"\br8_[A-Za-z0-9]{37}",
+    // 46: A bare `Bearer <token>` outside an `Authorization:` header. The zero-regex scanner
     // `each_bare_bearer` also skips all-lowercase English words (e.g. `bearer responsibilities`).
     r#"(?i)((?-u:\b)bearer[ \t]+)[A-Za-z0-9._~+/=-]{16,}"#,
-    // 31: A value assigned to a name that ends in a sensitive word (`KEY`: snake, kebab, dotted,
+    // 47: A value assigned to a name that ends in a sensitive word (`KEY`: snake, kebab, dotted,
     // camelCase or PascalCase), as in an environment dump,
     // connection string, or config file. `max_tokens: 4096` does not end in one, so it is left
     // alone. The scanner in `each_sensitive_assignment` also skips obvious code syntax (type
     // annotations, function calls, comparison operators, and inline prose) so ordinary source code
     // is not mangled.
-    r#"((?:(?i-u:\b(?:[a-z0-9]+[_.-])*(?:secret|token|password|passwd|passphrase|pwd|db[_-]?pass|(?:api|access|account|private|secret|signing|encryption|master|session|auth|client|hmac|webhook|app)[_-]?key|secret[_-]?key[_-]?base|credentials?))|(?-u:[A-Za-z0-9])(?:S(?i-u:ecret|ecret[_-]?key|ecret[_-]?key[_-]?base|igning[_-]?key|ession[_-]?key)|T(?i-u:oken)|P(?i-u:assword|asswd|assphrase|wd|rivate[_-]?key)|D(?i-u:b[_-]?pass)|A(?i-u:pi[_-]?key|ccess[_-]?key|ccount[_-]?key|uth[_-]?key|pp[_-]?key)|E(?i-u:ncryption[_-]?key)|M(?i-u:aster[_-]?key)|C(?i-u:lient[_-]?key|redentials?)|H(?i-u:mac[_-]?key)|W(?i-u:ebhook[_-]?key)))["']?\s*[=:]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s"';]+)"#,
+    concat!(
+        r#"((?:(?i-u:\b(?:[a-z0-9]+[_.-])*(?:secret|token|password|passwd|passphrase|pwd|db[_-]?pass|(?:smtp|email|mail|mysql|postgres|redis|ftp)[_-]?pass|(?:api|access|account|private|secret|signing|encryption|master|session|auth|client|hmac|webhook|app)[_-]?key|secret[_-]?key[_-]?base|credentials?))|(?-u:[A-Za-z0-9])(?:S(?i-u:ecret|ecret[_-]?key|ecret[_-]?key[_-]?base|igning[_-]?key|ession[_-]?key|mtp[_-]?pass)|T(?i-u:oken)|P(?i-u:assword|asswd|assphrase|wd|rivate[_-]?key|ostgres[_-]?pass)|D(?i-u:b[_-]?pass)|A(?i-u:pi[_-]?key|ccess[_-]?key|ccount[_-]?key|uth[_-]?key|pp[_-]?key)|E(?i-u:ncryption[_-]?key|mail[_-]?pass)|M(?i-u:aster[_-]?key|(?:ail|ysql)[_-]?pass)|R(?i-u:edis[_-]?pass)|F(?i-u:tp[_-]?pass)|C(?i-u:lient[_-]?key|redentials?)|H(?i-u:mac[_-]?key)|W(?i-u:ebhook[_-]?key)))(?:\\?["'])?\s*[=:]\s*)(?:(?:"#,
+        string_literal!(),
+        r#")(?:\s*\+\s*(?:"#,
+        string_literal!(),
+        r#"))*|`[^`\n]*`|[^\s"';]+)"#
+    ),
 ];
 
 const REPLACEMENTS: &[&str] = &[
@@ -95,6 +138,22 @@ const REPLACEMENTS: &[&str] = &[
     MARK,
     MARK_KEEP_1,
     MARK_KEEP_2,
+    MARK,
+    MARK,
+    MARK,
+    MARK,
+    MARK,
+    MARK,
+    MARK,
+    MARK,
+    MARK,
+    MARK,
+    MARK,
+    MARK,
+    MARK,
+    MARK,
+    MARK,
+    MARK,
     MARK,
     MARK,
     MARK,
@@ -184,6 +243,63 @@ const PREFILTER_NEEDLES: &[(&[u8], usize)] = &[
     (b"dp.scim.", 29),
     (b"dp.audit.", 29),
     (b"dp.pt.", 29),
+    (b"glagent-", 30),
+    (b"glcbt-", 30),
+    (b"gldt-", 30),
+    (b"glffct-", 30),
+    (b"glft-", 30),
+    (b"glimt-", 30),
+    (b"gloas-", 30),
+    (b"glptt-", 30),
+    (b"glrt-", 30),
+    (b"glsoat-", 30),
+    (b"AGE-SECRET-KEY-1", 31),
+    (b"dckr_pat_", 32),
+    (b"dckr_oat_", 32),
+    (b"rubygems_", 33),
+    (b"tskey-", 34),
+    (b"gsk_", 35),
+    (b"xai-", 36),
+    (b"GOCSPX-", 37),
+    (b"ntn_", 38),
+    (b"figd_", 39),
+    (b"sntrys_", 40),
+    (b"sbp_", 41),
+    (b"pplx-", 42),
+    (b"dapi", 43),
+    (b":AA", 44),
+    (b"r8_", 45),
+];
+
+/// Short markers that ordinary words end or start with, as `(rule, prefix, shortest tail)`: the
+/// rule is compiled only when the marker starts a word and enough text follows it.
+const GUARDED_PREFIXES: &[(usize, &[u8], usize)] = &[
+    (5, b"sk-", 20),
+    (10, b"eyJ", 26),
+    (14, b"hf_", 20),
+    (15, b"SG.", 66),
+    (35, b"gsk_", 40),
+    (36, b"xai-", 60),
+    (38, b"ntn_", 40),
+    (41, b"sbp_", 40),
+    (42, b"pplx-", 40),
+    (43, b"dapi", 32),
+    (45, b"r8_", 37),
+];
+
+/// Reports the start and end of every span of a text to replace, in order.
+type Scanner = fn(&str, &mut dyn FnMut(usize, usize));
+
+/// The scanners that need no regex.
+const SCANNERS: &[Scanner] = &[
+    each_bare_bearer,
+    each_yaml_block_secret,
+    each_sensitive_assignment,
+    each_quoted_key_value,
+    each_markup_secret,
+    each_header_secret,
+    each_flag_secret,
+    each_curl_password,
 ];
 
 static PREFILTER: LazyLock<AhoCorasick> = LazyLock::new(|| {
@@ -203,20 +319,14 @@ fn candidate_rules(bytes: &[u8]) -> u64 {
     for found in PREFILTER.find_iter(bytes) {
         mask |= 1u64 << PREFILTER_NEEDLES[found.pattern().as_usize()].1;
     }
-    if (mask & (1u64 << 5)) != 0 && !may_match_word_prefix(bytes, b"sk-", 20) {
-        mask &= !(1u64 << 5);
+    for &(index, prefix, min_tail) in GUARDED_PREFIXES {
+        let bit = 1u64 << index;
+        if mask & bit != 0 && !may_match_word_prefix(bytes, prefix, min_tail) {
+            mask &= !bit;
+        }
     }
     if (mask & (1u64 << 6)) != 0 && !may_match_xox(bytes) {
         mask &= !(1u64 << 6);
-    }
-    if (mask & (1u64 << 10)) != 0 && !may_match_word_prefix(bytes, b"eyJ", 26) {
-        mask &= !(1u64 << 10);
-    }
-    if (mask & (1u64 << 14)) != 0 && !may_match_word_prefix(bytes, b"hf_", 20) {
-        mask &= !(1u64 << 14);
-    }
-    if (mask & (1u64 << 15)) != 0 && !may_match_word_prefix(bytes, b"SG.", 66) {
-        mask &= !(1u64 << 15);
     }
     if may_match_auth_header(bytes) {
         mask |= 1u64 << AUTH_HEADER_RULE;
@@ -261,18 +371,9 @@ pub(crate) fn collect_secret_spans(text: &str, spans: &mut Vec<(usize, usize)>) 
             }
         }
     }
-    each_bare_bearer(text, |val_start, val_end| {
-        spans.push((val_start, val_end));
-    });
-    each_sensitive_assignment(text, |val_start, val_end| {
-        spans.push((val_start, val_end));
-    });
-    each_quoted_key_value(text, |val_start, val_end| {
-        spans.push((val_start, val_end));
-    });
-    each_markup_secret(text, |val_start, val_end| {
-        spans.push((val_start, val_end));
-    });
+    for scan in SCANNERS {
+        scan(text, &mut |start, end| spans.push((start, end)));
+    }
 }
 
 /// The text with credential-like values replaced by `[redacted]`. Text without any is returned
@@ -287,21 +388,10 @@ pub fn secrets(text: &str) -> Cow<'_, str> {
             current = Cow::Owned(changed);
         }
     }
-    if let Cow::Owned(changed) = redact_bare_bearer(&current) {
-        current = Cow::Owned(changed);
-    }
-    if let Cow::Owned(changed) = redact_sensitive_assignments(&current) {
-        current = Cow::Owned(changed);
-    }
-    if let Cow::Owned(changed) = replace_spans(&current, |text, each| {
-        each_quoted_key_value(text, each);
-    }) {
-        current = Cow::Owned(changed);
-    }
-    if let Cow::Owned(changed) = replace_spans(&current, |text, each| {
-        each_markup_secret(text, each);
-    }) {
-        current = Cow::Owned(changed);
+    for scan in SCANNERS {
+        if let Cow::Owned(changed) = replace_spans(&current, scan) {
+            current = Cow::Owned(changed);
+        }
     }
     current
 }
@@ -498,6 +588,13 @@ mod tests {
             "AccountKey",
             "pwd",
             "db_pass",
+            "smtp_pass",
+            "SmtpPass",
+            "email-pass",
+            "EmailPass",
+            "MAIL_PASS",
+            "RedisPass",
+            "render_pass",
             "credential",
             "credentials",
             "key",
@@ -514,7 +611,7 @@ mod tests {
             "Pwd",
             "Key",
         ];
-        let quotes = ["", "\"", "'"];
+        let quotes = ["", "\"", "'", "\\\"", "\\"];
         let seps = ["=", ":", " = ", ": ", "\t=\t", "\n=", " "];
         let values = [
             "abc123",
@@ -529,6 +626,32 @@ mod tests {
             "a=b",
             "",
             "  leading",
+            "\"\"\"t1\nt2\"\"\"",
+            "'''t3'",
+            "b'v3'",
+            "Rb\"v4\"",
+            "u8\"v5",
+            "zz\"v6\"",
+            "$@\"v7\"",
+            "#\"v8\"#",
+            "r#\"v\"9\"#",
+            "br##\"v\"#10\"##",
+            "r#\"v11\"",
+            "\"v\\\"12\"",
+            "'v\\'13",
+            "\"v14\\\"",
+            "'v''15'",
+            "\"v\"\"16\nx",
+            "\"v\"\"\\\"17\n",
+            "\"\\é\"",
+            "\\\"v18\\\"",
+            "\\'v19",
+            "`v 20`",
+            "\"c1\" + 'c2'",
+            "\"c3\"\n+ r#\"c4\"# +b\"c5\"",
+            "\"c6\" + bare",
+            "`v21\n",
+            "\\",
         ];
         let mut seed = 0x5eed_cafe_1234_5678u64;
         let mut next = || {
@@ -608,6 +731,38 @@ mod tests {
             "glsa_abcdefghijklmnopqrstuvwxyz012345_abcd1234",
             "lin_api_abcdefghijklmnopqrstuvwxyz0123456789ABCD",
             "dp.st.dev.0123456789abcdefghijklmnopqrstuvwxyzABCD",
+            // Made-up values in two pieces, so that secret scanners do not take this file for a leak.
+            concat!("glrt-", "abcdefghij0123456789"),
+            concat!(
+                "AGE-SECRET-KEY-",
+                "1QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7LQPZRY9X8GF2TVDW0S3JN54KHC"
+            ),
+            concat!("dckr_", "pat_0123456789abcdefghijABCDEFG"),
+            concat!(
+                "rubygems_",
+                "0123456789abcdef0123456789abcdef0123456789abcdef"
+            ),
+            concat!(
+                "tskey-",
+                "auth-kABCDEF1CNTRL-0123456789abcdefghijABCDEFGHIJ01"
+            ),
+            concat!(
+                "gsk_",
+                "0123456789abcdefghijABCDEFGHIJ0123456789abcdefghijAB"
+            ),
+            concat!(
+                "xai-",
+                "0123456789abcdefghijABCDEFGHIJ0123456789abcdefghijABCDEFGHIJ0123456789abcdefghij"
+            ),
+            concat!("GOCSPX-", "0123456789abcdefghijABCDEFGH"),
+            concat!("ntn_", "0123456789abcdefghijABCDEFGHIJ0123456789abcdef"),
+            concat!("figd_", "0123456789abcdefghijABCDEFGHIJ0123456789"),
+            concat!("sntrys_", "0123456789abcdefghijABCDEFGHIJ0123456789"),
+            concat!("sbp_", "0123456789abcdef0123456789abcdef01234567"),
+            concat!("pplx-", "0123456789abcdefghijABCDEFGHIJ0123456789abcdefgh"),
+            concat!("dapi", "0123456789abcdef0123456789abcdef"),
+            concat!("123456789:", "AA0123456789abcdefghijABCDEFGHIJ012"),
+            concat!("r8_", "0123456789abcdefghijABCDEFGHIJ0123456"),
         ];
         assert_eq!(samples.len(), FIXED_RULE_COUNT);
         for (rule_index, sample) in samples.iter().enumerate() {
@@ -672,7 +827,7 @@ mod tests {
         let assignment = PATTERNS[PATTERNS.len() - 1];
         let start = "((?:".len();
         let end = assignment
-            .find(r#"["']?\s*[=:]"#)
+            .find(r#"(?:\\?["'])?\s*[=:]"#)
             .expect("key ends before the separator");
         format!("(?:{}", &assignment[start..end])
     }
@@ -680,8 +835,9 @@ mod tests {
     #[test]
     fn quoted_key_scanner_matches_reference_regex_on_random_inputs() {
         let reference = Regex::new(&format!(
-            r#"["'][A-Za-z0-9_.-]*{}["']\s*(?:,|=>|\]\s*(?:\|\|=|:=|=))\s*("[^"\n]*"|'[^'\n]*')"#,
-            key_pattern()
+            r#"["'][A-Za-z0-9_.-]*{}["']\s*(?:,|=>|\]\s*(?:\|\|=|:=|=))\s*((?:{literal})(?:\s*\+\s*(?:{literal}))*)"#,
+            key_pattern(),
+            literal = string_literal!()
         ))
         .expect("reference regex");
         let inputs = random_key_inputs(
@@ -705,6 +861,32 @@ mod tests {
                     "bare",
                     "'it''s'",
                     "\"a\", \"b\"",
+                    "\"\"\"t1\nt2\"\"\"",
+                    "'''t3'",
+                    "b'v3'",
+                    "Rb\"v4\"",
+                    "u8\"v5",
+                    "zz\"v6\"",
+                    "$@\"v7\"",
+                    "#\"v8\"#",
+                    "r#\"v\"9\"#",
+                    "br##\"v\"#10\"##",
+                    "r#\"v11\"",
+                    "\"v\\\"12\"",
+                    "'v\\'13",
+                    "\"v14\\\"",
+                    "'v''15'",
+                    "\"v\"\"16\nx",
+                    "\"v\"\"\\\"17\n",
+                    "\"\\é\"",
+                    "\\\"v18\\\"",
+                    "\\'v19",
+                    "`v 20`",
+                    "\"c1\" + 'c2'",
+                    "\"c3\"\n+ r#\"c4\"# +b\"c5\"",
+                    "\"c6\" + bare",
+                    "`v21\n",
+                    "\\",
                 ],
                 &["", ")", ";", ",\n"],
             ],
@@ -825,6 +1007,351 @@ mod tests {
         ];
         for line in code {
             assert_eq!(secrets(line), line);
+        }
+    }
+
+    #[test]
+    fn a_whole_string_literal_is_replaced_in_every_language() {
+        for (text, expected) in [
+            // Triple-quoted strings, also over several lines.
+            (
+                "password = \"\"\"hunter2\"\"\"\nx = 1",
+                "password = [redacted]\nx = 1",
+            ),
+            (
+                "password = '''hunter2\nhunter3'''\nx = 1",
+                "password = [redacted]\nx = 1",
+            ),
+            ("password = \"\"\"\nhunter2\n", "password = [redacted]"),
+            // Prefixed literals: Python, C, C++, C#, SQL and shell.
+            ("password = b'hunter2'", "password = [redacted]"),
+            ("password = Rb\"hunter2\"", "password = [redacted]"),
+            ("password = f\"hunter2-{x}\"", "password = [redacted]"),
+            ("var password = @\"hunter2\";", "var password = [redacted];"),
+            ("var password = $\"hunter2\";", "var password = [redacted];"),
+            ("password = u8\"hunter2\";", "password = [redacted];"),
+            ("PASSWORD = N'hunter2'", "PASSWORD = [redacted]"),
+            // Rust raw strings, which may hold quotes.
+            ("let password = r\"hunter2\";", "let password = [redacted];"),
+            (
+                "let password = r#\"hun\"ter2\"#;",
+                "let password = [redacted];",
+            ),
+            (
+                "let password = br##\"hun\"#ter2\"##;",
+                "let password = [redacted];",
+            ),
+            // Escaped and doubled quotes.
+            (
+                "password = \"hun\\\"ter2\"; x()",
+                "password = [redacted]; x()",
+            ),
+            ("password = 'hun\\'ter2'; x()", "password = [redacted]; x()"),
+            ("password = 'hun''ter2'; x()", "password = [redacted]; x()"),
+            ("password = \"C:\\\"\nx = 1", "password = [redacted]\nx = 1"),
+            // JavaScript and Go backticks.
+            (
+                "const password = `hun ter2`;",
+                "const password = [redacted];",
+            ),
+            ("password := `hun ter2`", "password := [redacted]"),
+            // JSON inside a string.
+            (
+                "\"{\\\"password\\\":\\\"hun ter2\\\",\\\"id\\\":1}\"",
+                "\"{\\\"password\\\":[redacted],\\\"id\\\":1}\"",
+            ),
+            // The same literals as arguments and indexed values.
+            (
+                "define('DB_PASSWORD', 'hun\\'ter2');",
+                "define('DB_PASSWORD', [redacted]);",
+            ),
+            (
+                "os.environ[\"API_KEY\"] = b\"hunter2\"",
+                "os.environ[\"API_KEY\"] = [redacted]",
+            ),
+        ] {
+            assert_eq!(secrets(text), expected, "{text}");
+            assert_eq!(secrets(expected), expected, "not stable: {expected}");
+            assert_eq!(crate::Config::default().redact(text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn literal_syntax_that_assigns_no_secret_stays_readable() {
+        for text in [
+            // The closing quotes of a docstring are not a value.
+            "\"\"\"Ask for the token: \"\"\"\ndef ask(): return 1\n\"\"\"Next\"\"\"",
+            "const token = `${header}.${body}`;",
+            "token = r.token;",
+            "let token = b.token;",
+            "tokens = \"\"\"a b c\"\"\"",
+            "name = r#\"plain\"#",
+        ] {
+            assert_eq!(secrets(text), text, "{text}");
+        }
+    }
+
+    #[test]
+    fn yaml_block_secrets_are_replaced_up_to_the_next_key() {
+        for (text, expected) in [
+            (
+                "db:\n  password: |\n    hunter2\n    hunter3\n  user: me\n",
+                "db:\n  password: |\n    [redacted]\n  user: me\n",
+            ),
+            (
+                "password: >-\n  hunter2\n\n  hunter3\n\nuser: me\n",
+                "password: >-\n  [redacted]\n\nuser: me\n",
+            ),
+            (
+                "- password: |2+ # note\r\n    hunter2\r\n  user: me\r\n",
+                "- password: |2+ # note\r\n    [redacted]\r\n  user: me\r\n",
+            ),
+            ("\"api_key\": |\n hunter2", "\"api_key\": |\n [redacted]"),
+        ] {
+            assert_eq!(secrets(text), expected, "{text}");
+            assert_eq!(secrets(expected), expected, "not stable: {expected}");
+            assert_eq!(crate::Config::default().redact(text), expected, "{text}");
+        }
+        for text in [
+            "description: |\n  hunter2\n",
+            "password: |\nuser: me\n",
+            "password: |\n",
+            "type Token = {\n  token:\n    | string\n    | null;\n}",
+            "| token: |\n| ----- |\n",
+        ] {
+            assert_eq!(secrets(text), text, "{text}");
+        }
+    }
+
+    #[test]
+    fn url_passwords_are_replaced_without_a_user_and_with_an_at_sign() {
+        for (text, expected) in [
+            (
+                "redis://:hunter2@cache:6379/0",
+                "redis://:[redacted]@cache:6379/0",
+            ),
+            (
+                "postgres://u:hun@ter2@db/app",
+                "postgres://u:[redacted]@db/app",
+            ),
+            (
+                "[\"amqp://u:hunter2@mq\",\"ops@example.test\"]",
+                "[\"amqp://u:[redacted]@mq\",\"ops@example.test\"]",
+            ),
+            (
+                "https://u:hunter2@h?mail=a@b.test",
+                "https://u:[redacted]@h?mail=a@b.test",
+            ),
+        ] {
+            assert_eq!(secrets(text), expected, "{text}");
+        }
+        for text in [
+            "http://localhost:3000/@scope/pkg",
+            "https://example.test/a:b@c",
+            "http://[::1]:8080/",
+            "see https://example.test: ask ops@example.test",
+        ] {
+            assert_eq!(secrets(text), text, "{text}");
+        }
+    }
+
+    #[test]
+    fn pgp_private_key_blocks_and_api_key_headers_are_replaced() {
+        assert_eq!(
+            secrets(
+                "x\n-----BEGIN PGP PRIVATE KEY BLOCK-----\nAAAA\n-----END PGP PRIVATE KEY BLOCK-----\ny"
+            ),
+            "x\n[redacted]\ny"
+        );
+        let public =
+            "-----BEGIN PGP PUBLIC KEY BLOCK-----\nAAAA\n-----END PGP PUBLIC KEY BLOCK-----";
+        assert_eq!(secrets(public), public);
+        assert_eq!(
+            secrets("Authorization: ApiKey aHVudGVyMjpodW50ZXIz"),
+            "Authorization: ApiKey [redacted]"
+        );
+    }
+
+    #[test]
+    fn words_that_only_start_like_a_provider_token_stay_readable() {
+        for text in [
+            "gldt-short",
+            "the xai-org repository",
+            "gsk_config_loader",
+            "tskey-auth",
+            "ntn_handler and figd_client and sbp_total",
+            "maxai-0123456789012345678901234567890123456789012345678901234567890123",
+            "pplx-embed-v1",
+            "rubygems_mirror_url",
+            "AGE-SECRET-KEY-1",
+            "dckr_pat_example",
+        ] {
+            assert_eq!(secrets(text), text, "{text}");
+        }
+    }
+
+    /// A hostile file is as large as a file that is read, 256 KiB, and repeats what makes a scanner
+    /// look back or ahead. Linear scanners need milliseconds; one that is quadratic needs many
+    /// seconds in a debug build.
+    #[test]
+    fn hostile_repetition_is_scanned_in_linear_time() {
+        for unit in [
+            "\"\"\"token:\"\"\"",
+            "\"\"\"token:\"\"\" ",
+            "'''token='''\"\"\"token:\"\"\"",
+            "token=`a ",
+            "token=\"\\\"",
+            "token='''' ",
+            "token=r#\"a\" ",
+            "token=r######",
+            "token: |\n\n",
+            "token: |\n  token: |\n",
+            "token: |",
+            "token: | # ",
+            "\"token\",",
+            "<token>",
+            "a://b:c@",
+            "://:",
+            "a_token",
+            "--token ",
+            "--token \"",
+            "curl ",
+            "curl -u a:b ",
+            "curl -u a:b \\\n",
+            "cookie: ",
+            "cookie: a=b;",
+            "authorization: ",
+            "token=\"a\" + ",
+            "token=\"a\"+\"b\" ",
+        ] {
+            let text = unit.repeat(262_144 / unit.len());
+            let started = std::time::Instant::now();
+            let _ = secrets(&text);
+            let elapsed = started.elapsed();
+            assert!(elapsed.as_secs() < 3, "{unit:?} took {elapsed:?}");
+        }
+    }
+
+    #[test]
+    fn every_literal_of_a_concatenation_is_replaced() {
+        for (text, expected) in [
+            ("password = \"hun\" + \"ter2\";", "password = [redacted];"),
+            (
+                "String apiKey = \"hun\"\n    + \"ter\"\n    + \"two\";",
+                "String apiKey = [redacted];",
+            ),
+            (
+                "set(\"password\", 'hun' + 'ter2')",
+                "set(\"password\", [redacted])",
+            ),
+            (
+                "password = \"hun\" + suffix",
+                "password = [redacted] + suffix",
+            ),
+        ] {
+            assert_eq!(secrets(text), expected, "{text}");
+            assert_eq!(secrets(expected), expected, "not stable: {expected}");
+        }
+    }
+
+    #[test]
+    fn command_line_secrets_are_replaced() {
+        for (text, expected) in [
+            (
+                "mysql --password hunter2 -u root",
+                "mysql --password [redacted] -u root",
+            ),
+            (
+                "app --db-password 'hun ter' run",
+                "app --db-password [redacted] run",
+            ),
+            ("app --api-key \"abc\"", "app --api-key [redacted]"),
+            (
+                "curl -u admin:hunter2 https://x.test",
+                "curl -u admin:[redacted] https://x.test",
+            ),
+            (
+                "curl -s \\\n  --user 'admin:hun ter2' \\\n  https://x.test",
+                "curl -s \\\n  --user 'admin:[redacted]' \\\n  https://x.test",
+            ),
+        ] {
+            assert_eq!(secrets(text), expected, "{text}");
+            assert_eq!(secrets(expected), expected, "not stable: {expected}");
+        }
+        for text in [
+            "pass --token to sign in",
+            "app --token TOKEN --password <password>",
+            "app --token $TOKEN --password \"$PASSWORD\" --api-key \"${KEY2}\"",
+            "run(\"app --token \" + token1 + \"x\")",
+            "--password-file secret2.txt",
+            "--max-tokens 4096",
+            "docker run -u 1000:1000 app2",
+            "curl -u \"$NAME:$PASSWORD\" https://x.test",
+            "curl https://x.test\ndocker run -u root:wheel2 app",
+        ] {
+            assert_eq!(secrets(text), text, "{text}");
+        }
+    }
+
+    #[test]
+    fn bare_authorization_values_and_session_cookies_are_replaced() {
+        for (text, expected) in [
+            (
+                "Authorization: 0123456789abcdefABCDEF",
+                "Authorization: [redacted]",
+            ),
+            (
+                "headers[\"Authorization\"] = \"0123456789abcdefABCDEF\"",
+                "headers[\"Authorization\"] = \"[redacted]\"",
+            ),
+            (
+                "Set-Cookie: sid=0123456789abcdefAB; Domain=app2.staging.example.test; Path=/",
+                "Set-Cookie: sid=[redacted]; Domain=app2.staging.example.test; Path=/",
+            ),
+            (
+                "{\"Cookie\": \"a=1; s=0123456789abcdefAB\", \"Authorization\": \"0123456789abcdefABCDEF\"}",
+                "{\"Cookie\": \"a=1; s=[redacted]\", \"Authorization\": \"[redacted]\"}",
+            ),
+        ] {
+            assert_eq!(secrets(text), expected, "{text}");
+            assert_eq!(secrets(expected), expected, "not stable: {expected}");
+        }
+        for text in [
+            "authorization: string;",
+            "authorization = build_oauth2_authorization_header(user)",
+            "Authorization: AWS4-HMAC-SHA256 Credential=",
+            "authorization == expected_authorization_2",
+            "cookie = parse_cookie(request)",
+            "Set-Cookie: theme=dark; Max-Age=31536000; SameSite=Lax",
+            "cookies: enabled",
+        ] {
+            assert_eq!(secrets(text), text, "{text}");
+        }
+    }
+
+    #[test]
+    fn service_passwords_named_pass_are_replaced_but_other_passes_are_not() {
+        for text in [
+            "smtp_pass=hunter2",
+            "MAIL_PASS=hunter2",
+            "EMAIL_PASS=hunter2",
+            "mysql-pass: hunter2",
+            "appSmtpPass = 'hunter2'",
+            "redis_pass: hunter2",
+            "storeMailPass = hunter2",
+        ] {
+            let redacted = secrets(text);
+            assert!(!redacted.contains("hunter2"), "{text} -> {redacted}");
+        }
+        for text in [
+            "render_pass = \"shadow1\"",
+            "first_pass = 3",
+            "bypass: true",
+            "r8_unorm",
+            "dapi_client",
+            "12:AA",
+        ] {
+            assert_eq!(secrets(text), text, "{text}");
         }
     }
 }

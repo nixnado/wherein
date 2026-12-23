@@ -344,7 +344,7 @@ impl InvertedIndex {
             let with = files_with as f64;
             ((1.0 + (files_f - with + 0.5) / (with + 0.5)).ln() / most).clamp(0.0, 1.0)
         };
-        let content_weight = query.content_weight();
+        let content_weight = query.content_weight(&path_count);
         let mut path_rarity = [0.0f64; MAX_TERMS];
         let mut definition_rarity = [0.0f64; MAX_TERMS];
         for t in 0..terms_len {
@@ -394,7 +394,9 @@ impl InvertedIndex {
                 }
                 score += content_weight * content;
             }
-            if !focus.is_empty() && in_focus(base.path(doc_id), focus) {
+            let path = base.path(doc_id);
+            score = query.path_prior(path, cand.named_kind != 0, score);
+            if !focus.is_empty() && in_focus(path, focus) {
                 score += FOCUS_BOOST;
             }
             if score > 0.0 {
@@ -424,10 +426,13 @@ impl InvertedIndex {
                     best = Some((weight, why));
                 }
             };
+            let mut named = false;
             if query.lower.contains(scratch.path_lower.as_str()) {
+                named = true;
                 score += NAMED;
                 consider(NAMED, Reason::Named);
             } else if mentions(&query.lower, file_name) {
+                named = true;
                 score += NAMED_BY_FILE_NAME;
                 consider(NAMED_BY_FILE_NAME, Reason::Named);
             }
@@ -487,6 +492,7 @@ impl InvertedIndex {
                     );
                 }
             }
+            score = query.path_prior(&entry.path, named, score);
             if !focus.is_empty() && in_focus(&entry.path, focus) {
                 score += FOCUS_BOOST;
             }

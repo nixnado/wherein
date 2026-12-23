@@ -3,9 +3,14 @@
 //! Prompt term extraction, boilerplate deprioritization for long/code prompts, and L1-resident
 //! prefix bitmasks for fast matching during file scanning.
 
-use std::{collections::HashSet, ops::RangeInclusive};
+use std::{
+    borrow::Cow,
+    collections::HashSet,
+    hash::{Hash, Hasher},
+    ops::RangeInclusive,
+};
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 
 use super::stem::{
     LINK, bloom_set, each_hyphenated, each_raw_bytes, may_have_link, normalized, normalized_stem,
@@ -176,6 +181,18 @@ pub(crate) struct Query {
     pub terms: Vec<String>,
     /// Terms used as a receiver in a qualified identifier such as inventory.reserve.
     receivers: u32,
+    /// The term a commit-style question names first, such as `zha` in "zha: trigger not firing".
+    /// Unlike a qualified name it may be any word (`KeyError: ...`), so it counts as a receiver only
+    /// when the project has a path with it.
+    subject: u32,
+    /// The question's words, split at anything that is not a letter or digit, for matching whole
+    /// folder names.
+    words: FxHashSet<String>,
+    /// Hashes of every run of up to [`MAX_NAME_PARTS`] words of the question, for matching whole
+    /// file names such as `device_trigger.py` in "device trigger" in constant time per file.
+    phrases: FxHashSet<u64>,
+    /// Whether the question is about tests, so test files keep their full weight.
+    about_tests: bool,
     /// Bitmasks of query term indices (0..32) matching byte 0, byte 1 and byte 2
     /// case-insensitively. Every query term is at least 3 ASCII bytes long, so ANDing these three
     /// L1-resident tables rejects >99.99% of non-matching words in three instructions.
@@ -191,6 +208,182 @@ pub(crate) struct Query {
     /// skip scanning a cached file's definitions in four bitwise ops when no definition can match.
     pub(crate) prefix_bloom: [u64; 4],
     lengths: RangeInclusive<usize>,
+}
+
+/// The most words of a file name that are matched as a phrase of the question.
+const MAX_NAME_PARTS: usize = 4;
+
+/// Words that make a question about tests.
+const TEST_WORDS: &[&str] = &[
+    "test",
+    "tests",
+    "testing",
+    "tested",
+    "spec",
+    "specs",
+    "snapshot",
+    "snapshots",
+    "pytest",
+    "unittest",
+    "fixture",
+    "fixtures",
+    "conftest",
+    "jest",
+    "vitest",
+];
+
+/// File names too common to say which file a question means.
+const GENERIC_STEMS: &[&str] = &[
+    "init",
+    "main",
+    "index",
+    "mod",
+    "lib",
+    "util",
+    "utils",
+    "helper",
+    "helpers",
+    "common",
+    "const",
+    "constants",
+    "types",
+    "base",
+    "test",
+    "tests",
+    "conftest",
+    "readme",
+    "setup",
+    "src",
+    "source",
+    "app",
+    "apps",
+    "pkg",
+    "packages",
+    "components",
+    "internal",
+    "crates",
+    "spec",
+    "specs",
+];
+
+/// Commit-style subjects that are not a part of the project.
+const SUBJECT_KINDS: &[&str] = &[
+    "fix", "fixes", "feat", "feature", "chore", "docs", "doc", "refactor", "perf", "test", "tests",
+    "build", "style", "revert", "bug", "error", "warning", "note", "question", "todo", "issue",
+    "task", "ci", "wip", "help", "why", "how", "what",
+];
+
+/// The part a commit-style question names first, as `zha` in "zha: trigger not firing" or
+/// "fix(zha)!: trigger not firing". It narrows the question like a qualified name does.
+fn subject_prefix(lower: &str) -> Option<&str> {
+    let (head, rest) = lower.trim_start().split_once(':')?;
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    // `!` marks a breaking change.
+    let head = head.strip_suffix('!').unwrap_or(head);
+    let scope = match head.split_once('(') {
+        Some((_, inner)) => inner.strip_suffix(')')?,
+        None => head,
+    };
+    let ident = |word: &str| {
+        word.len() >= 3
+            && word.as_bytes()[0].is_ascii_alphabetic()
+            && word
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    };
+    (ident(scope) && !SUBJECT_KINDS.contains(&scope)).then_some(scope)
+}
+
+/// `text` in lower case, borrowed when it already is.
+fn lowercase(text: &str) -> Cow<'_, str> {
+    if text
+        .bytes()
+        .any(|byte| byte.is_ascii_uppercase() || !byte.is_ascii())
+    {
+        Cow::Owned(text.to_lowercase())
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+/// Generated snapshot files: their text repeats what the code under test prints.
+pub(crate) fn is_snapshot_path(path: &str) -> bool {
+    let file_name = path.rsplit('/').next().unwrap_or_default();
+    file_name.rsplit_once('.').is_some_and(|(_, ext)| {
+        ext.eq_ignore_ascii_case("ambr") || ext.eq_ignore_ascii_case("snap")
+    }) || path.split('/').any(|segment| {
+        segment.eq_ignore_ascii_case("__snapshots__") || segment.eq_ignore_ascii_case("snapshots")
+    })
+}
+
+/// Test files by the usual conventions: `tests/`, `test_x.py`, `x_test.go`, `x_spec.rb` and
+/// `x.test.ts` in any case, and `XTest.java`, `XTests/`, `X.Tests/` or `XSpec.scala` by theirs.
+pub(crate) fn is_test_path(path: &str) -> bool {
+    const FOLDERS: &[&str] = &["test", "tests", "__tests__", "spec", "specs"];
+    const CAMEL_ENDINGS: &[&str] = &["Test", "Tests", "Spec", "Specs"];
+    let mut segments = path.rsplit('/');
+    let file_name = segments.next().unwrap_or_default();
+    let (stem, extensions) = file_name.split_once('.').unwrap_or((file_name, ""));
+    let starts = |prefix: &str| {
+        stem.get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+    };
+    let ends = |suffix: &str| {
+        stem.len()
+            .checked_sub(suffix.len())
+            .and_then(|at| stem.get(at..))
+            .is_some_and(|end| end.eq_ignore_ascii_case(suffix))
+    };
+    let camel = |name: &str| CAMEL_ENDINGS.iter().any(|ending| name.ends_with(ending));
+    starts("test_")
+        || ends("_test")
+        || ends("_spec")
+        || stem.eq_ignore_ascii_case("conftest")
+        || camel(stem)
+        || extensions.rsplit_once('.').is_some_and(|(kinds, _)| {
+            kinds
+                .split('.')
+                .any(|kind| kind.eq_ignore_ascii_case("test") || kind.eq_ignore_ascii_case("spec"))
+        })
+        || segments.any(|folder| {
+            camel(folder) || FOLDERS.iter().any(|name| folder.eq_ignore_ascii_case(name))
+        })
+}
+
+/// The words of a file name: split at `_`, `-` and changes of case.
+fn name_parts(stem: &str) -> impl Iterator<Item = &str> {
+    stem.split(['_', '-']).flat_map(|word| {
+        let bytes = word.as_bytes();
+        let mut from = 0;
+        std::iter::from_fn(move || {
+            if from >= bytes.len() {
+                return None;
+            }
+            let starts_word = |at: usize| {
+                bytes[at].is_ascii_uppercase()
+                    && (!bytes[at - 1].is_ascii_uppercase()
+                        || bytes.get(at + 1).is_some_and(u8::is_ascii_lowercase))
+            };
+            let to = (from + 1..bytes.len())
+                .find(|&at| starts_word(at))
+                .unwrap_or(bytes.len());
+            let part = &word[from..to];
+            from = to;
+            Some(part)
+        })
+    })
+}
+
+/// A hash of `words` in order, the same for a word and its plural.
+fn phrase_hash<S: AsRef<str>>(words: &[S]) -> u64 {
+    let mut hasher = FxHasher::default();
+    for word in words {
+        let word = word.as_ref();
+        word.strip_suffix('s').unwrap_or(word).hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 impl Query {
@@ -214,6 +407,7 @@ impl Query {
             })
             .map(|(left, _)| normalized(left))
             .collect();
+        let subject = subject_prefix(&lower).map(normalized);
 
         struct Candidate {
             term: String,
@@ -281,7 +475,7 @@ impl Query {
             candidates.sort_by(|a, b| {
                 let key = |c: &Candidate| -> (u8, u8, u8, u16, usize) {
                     let is_boiler = CODE_BOILERPLATE.contains(&c.term.as_str());
-                    let tier = if receivers.contains(&c.term) {
+                    let tier = if receivers.contains(&c.term) || subject.as_ref() == Some(&c.term) {
                         4
                     } else if is_boiler {
                         0
@@ -337,8 +531,27 @@ impl Query {
         let receivers = terms.iter().enumerate().fold(0u32, |mask, (i, term)| {
             mask | (u32::from(receivers.contains(term)) << i)
         });
+        // A term that is also used as a qualified name is a receiver either way.
+        let subject = terms
+            .iter()
+            .position(|term| subject.as_ref() == Some(term))
+            .map_or(0, |index| 1u32 << index)
+            & !receivers;
+        let in_order: Vec<&str> = lower
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .collect();
+        let about_tests = in_order.iter().any(|word| TEST_WORDS.contains(word));
+        let phrases = (1..=MAX_NAME_PARTS)
+            .flat_map(|length| in_order.windows(length).map(phrase_hash))
+            .collect();
+        let words = in_order.into_iter().map(str::to_owned).collect();
         Self {
             receivers,
+            subject,
+            words,
+            phrases,
+            about_tests,
             lower,
             terms,
             first_mask,
@@ -353,7 +566,7 @@ impl Query {
 
     /// Give an explicit namespace in a path comparable weight to a named file.
     pub(crate) fn path_weight(&self, term: usize, rarity: f64) -> f64 {
-        let base = if self.receivers & (1 << term) != 0 {
+        let base = if (self.receivers | self.subject) & (1 << term) != 0 {
             // A named namespace identifies a group of files, like a focus path.
             super::NAMED + super::FOCUS_BOOST
         } else {
@@ -362,9 +575,109 @@ impl Query {
         base * rarity
     }
 
+    /// What a file's place in the project adds to or takes from `score`, its evidence so far:
+    /// a file whose whole name is words of the question, as `purge.py` in "why does purge lock",
+    /// gains as much as a rare path word; test files and generated snapshots weigh less unless
+    /// the question is about tests or has `named` the file, so the code being asked about comes
+    /// before its tests.
+    pub(crate) fn path_prior(&self, path: &str, named: bool, score: f64) -> f64 {
+        if score <= 0.0 {
+            return score;
+        }
+        let matched = self.name_words_named(path) + self.folders_named(path);
+        let adjusted = score + super::PATH_MATCH * matched as f64;
+        if self.about_tests || named {
+            adjusted
+        } else if is_snapshot_path(path) {
+            adjusted * super::SNAPSHOT_WEIGHT
+        } else if is_test_path(path) {
+            adjusted * super::TEST_WEIGHT
+        } else {
+            adjusted
+        }
+    }
+
+    /// How many distinct words of the question name a folder on the path, as `hue` in
+    /// `components/hue/light.py` for "hue light brightness", up to four.
+    fn folders_named(&self, path: &str) -> usize {
+        let mut seen = [""; 4];
+        let mut named = 0;
+        for folder in path.rsplit('/').skip(1) {
+            if folder.len() < 3 {
+                continue;
+            }
+            let Some(word) = self.words.get(lowercase(folder).as_ref()) else {
+                continue;
+            };
+            if GENERIC_STEMS.contains(&word.as_str()) || seen.contains(&word.as_str()) {
+                continue;
+            }
+            seen[named] = word;
+            named += 1;
+            if named == seen.len() {
+                break;
+            }
+        }
+        named
+    }
+
+    /// How many words the file name has, without those that mark a test, when the question has
+    /// them all in a row, else 0.
+    fn name_words_named(&self, path: &str) -> usize {
+        let file_name = path.rsplit('/').next().unwrap_or_default();
+        let stem = file_name.split('.').next().unwrap_or_default();
+        let is_marker = |part: &str| {
+            ["test", "tests", "spec", "specs"]
+                .iter()
+                .any(|marker| part.eq_ignore_ascii_case(marker))
+        };
+        // One more part than can match, and a marker at each end.
+        let mut parts = [""; MAX_NAME_PARTS + 3];
+        let mut count = 0;
+        for part in name_parts(stem) {
+            if count == parts.len() {
+                return 0;
+            }
+            parts[count] = part;
+            count += 1;
+        }
+        let mut parts = &parts[..count];
+        if let [first, rest @ ..] = parts
+            && is_marker(first)
+        {
+            parts = rest;
+        }
+        if let [rest @ .., last] = parts
+            && is_marker(last)
+        {
+            parts = rest;
+        }
+        if parts.is_empty()
+            || parts.len() > MAX_NAME_PARTS
+            || parts.iter().any(|part| part.len() < 3)
+        {
+            return 0;
+        }
+        let lower: [Cow<'_, str>; MAX_NAME_PARTS] =
+            std::array::from_fn(|index| lowercase(parts.get(index).copied().unwrap_or_default()));
+        let lower = &lower[..parts.len()];
+        if self.phrases.contains(&phrase_hash(lower))
+            && !lower
+                .iter()
+                .any(|part| GENERIC_STEMS.contains(&part.as_ref()))
+        {
+            parts.len()
+        } else {
+            0
+        }
+    }
+
     /// Limit the accumulated influence of incidental prose around an API name.
-    pub(crate) fn content_weight(&self) -> f64 {
-        if self.receivers == 0 {
+    /// `in_paths` holds how many paths of the project have each term.
+    pub(crate) fn content_weight(&self, in_paths: &[usize; MAX_TERMS]) -> f64 {
+        let subject_in_project =
+            self.subject != 0 && in_paths[self.subject.trailing_zeros() as usize] > 0;
+        if self.receivers == 0 && !subject_in_project {
             return super::CONTENT_WEIGHT;
         }
         super::CONTENT_WEIGHT / (self.terms.len() as f64 / 4.0).max(1.0).sqrt()

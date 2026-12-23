@@ -6,7 +6,7 @@ Nothing here is meant to put other tools down. Several tools do things `wherein`
 
 **Jump to:** [Quick guide](#quick-guide-when-to-choose-which-tool) · [1. Cross-platform performance](#1-cross-platform-performance) · [2. Real repositories & monorepo](#2-real-repositories-and-monorepo-relevance) · [3. Safety on untrusted repos](#3-safety-on-an-untrusted-repository) · [4. Output & multi-query comparison](#4-output-and-multi-query-comparison) · [5. Reproducibility & environments](#5-reproducibility-and-environments)
 
-> **Measurement baseline:** All `wherein` timings use the **default configuration** (no `--config` file; built-in filters and 34 redaction rules) with files warm in the OS page cache (best of 15 runs unless median is noted). Token counts are rough estimates (`bytes / 4`), and binary/repo sizes use binary MiB (`1024^2` bytes) with decimal MB noted where helpful. See [Section 5](#5-reproducibility-and-environments) for exact host/toolchain details and reproduction commands.
+> **Measurement baseline:** All `wherein` timings use the **default configuration** (no `--config` file; built-in filters and 54 redaction rules) with files warm in the OS page cache (best of 15 runs unless median is noted). Token counts are rough estimates (`bytes / 4`), and binary/repo sizes use binary MiB (`1024^2` bytes) with decimal MB noted where helpful. See [Section 5](#5-reproducibility-and-environments) for exact host/toolchain details and reproduction commands.
 
 ---
 
@@ -167,7 +167,7 @@ Measured on macOS (Apple M1 Pro, `wherein 0.2.1`, default config, warm OS page c
 `wherein --agent` complements interactive coding agents (Claude Code, Codex, Cursor) rather than replacing them:
 - **Turn-0 discovery / pre-fetch hook:** Deterministic first hop (`6 to 20 ms`, `~800 to 950 tokens`, zero LLM round-trips) when a repository has no `AGENTS.md` / `CLAUDE.md` (or it has drifted), or in CI PR-review bots, automated issue triage, and stateless subagents where interactive exploration would otherwise spend 2 to 5 tool turns.
 - **One-shot context for models without file tools (`ASK` mode):** Prompt-cache-stable project map plus line-numbered, secret-redacted excerpts in ~2k to 3.7k tokens.
-- **Safety boundary for untrusted repositories:** Enforces symlink/FIFO confinement, credential filtering, 34-rule in-place redaction, control/Unicode-Tag stripping, and fence widening before repository bytes enter a prompt.
+- **Safety boundary for untrusted repositories:** Enforces symlink/FIFO confinement, credential filtering, 54-rule in-place redaction, control/Unicode-Tag stripping, and fence widening before repository bytes enter a prompt.
 - **What `wherein` does not replace:** Exact regex search (`rg`), exact syntax-tree call graphs or type resolution (`probe`, tree-sitter, LSPs), and direct file reading before making edits.
 
 ---
@@ -195,7 +195,7 @@ Tested against a small Git repository containing six common hazards (verified on
 - `repomix` ships `secretlint` enabled by default and caught the inline GitHub token (dropping the whole file rather than leaking it), though it did not flag `credentials.json` with a generic `api_key` value.
 - `probe`, `rg`, and `gitingest` safely skip dotfiles, external symlinks, and named pipes, but are search/packing tools rather than redaction boundaries.
 - `files-to-prompt` is a thin concatenation pipe; callers should feed it vetted file lists rather than pointing it at an untrusted directory tree.
-- `wherein` combines TOCTOU-free `openat(O_DIRECTORY | O_NOFOLLOW)` confinement on Unix (pre-open reparse-point checks + single-open `FILE_FLAG_OPEN_REPARSE_POINT` on Windows), non-dotfile credential filtering, 34-rule in-place redaction behind a Teddy SIMD `aho-corasick` prefilter, control/ANSI/Unicode-Tag stripping, and collision-free fence widening. As noted in [README.md](../README.md), pattern-based filtering and redaction are best-effort safeguards, not a security guarantee.
+- `wherein` combines TOCTOU-free `openat(O_DIRECTORY | O_NOFOLLOW)` confinement on Unix (pre-open reparse-point checks + single-open `FILE_FLAG_OPEN_REPARSE_POINT` on Windows), non-dotfile credential filtering, 54-rule in-place redaction behind a Teddy SIMD `aho-corasick` prefilter, control/ANSI/Unicode-Tag stripping, and collision-free fence widening. As noted in [README.md](../README.md), pattern-based filtering and redaction are best-effort safeguards, not a security guarantee.
 
 ---
 
