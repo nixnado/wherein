@@ -137,6 +137,19 @@ where
     let mut cursor = root_dir.as_ref().map(RootDir::cursor);
     // Paths are redacted like file contents: a token committed as a file name must not reach the
     // model through the map when the same path is already redacted in a file's header.
+    let mut seeds = Vec::new();
+    if by_relevance {
+        seeds = ranked
+            .iter()
+            .filter_map(|item| {
+                Some(Seed {
+                    path: item.path.to_owned(),
+                    reason: clean_inline_with(&item.reason?.describe_with(config), config),
+                })
+            })
+            .take(MAX_SEEDS)
+            .collect();
+    }
     let map = if by_relevance {
         let outlined = ranked
             .iter()
@@ -146,6 +159,7 @@ where
         render_agent_map(
             total_files,
             ranked,
+            &seeds,
             tail_paths,
             outlined,
             budget.map.saturating_sub(text.len()),
@@ -162,19 +176,6 @@ where
         ask_map()
     };
     text.push_str(&config.redact(&map));
-    let mut seeds = Vec::new();
-    if by_relevance {
-        seeds = ranked
-            .iter()
-            .filter_map(|item| {
-                Some(Seed {
-                    path: item.path.to_owned(),
-                    reason: clean_inline_with(&item.reason?.describe_with(config), config),
-                })
-            })
-            .take(MAX_SEEDS)
-            .collect();
-    }
     let map_bytes = text.len();
 
     let terms: HashSet<String> = asked.terms.iter().cloned().collect();
@@ -358,6 +359,7 @@ where
 fn render_agent_map<'a, I>(
     total_files: usize,
     ranked: &[RankedItem<'a>],
+    seeds: &[Seed],
     tail_paths: impl Fn() -> I,
     outlined: usize,
     budget: usize,
@@ -371,21 +373,18 @@ where
     let mut text = map_header(total_files, omitted_files, outlined);
     let paths_limit = budget / 2;
     let mut listed = 0;
-    let mut reasons = 0;
+    let mut reasons = seeds.iter().peekable();
     for path in ranked.iter().map(|item| item.path).chain(tail_paths()) {
         if text.len() + path.len() + 1 > paths_limit {
             break;
         }
         text.push_str(path);
         // Keep reasons next to ranked paths instead of repeating the paths after the outlines.
-        if reasons < MAX_SEEDS
-            && let Some(reason) = ranked.get(listed).and_then(|item| item.reason)
-        {
-            reasons += 1;
-            let reason = clean_inline_with(&reason.describe_with(config), config);
+        if let Some(seed) = reasons.next_if(|seed| seed.path == path) {
+            let reason = &seed.reason;
             if text.len() + reason.len() + 5 <= paths_limit {
                 text.push_str("\n  (");
-                text.push_str(&reason);
+                text.push_str(reason);
                 text.push(')');
             }
         }

@@ -445,12 +445,26 @@ if (Test-Path $BinPath) {
 Write-Section "3. Windows Live CLI & Piped Stdin / CRLF Diagnostics"
 if (Test-Path $BinPath) {
     # Verify piped stdin with non-UTF-8 bytes + CRLF + JSON output on Windows.
-    $tmpLog = Join-Path ([System.IO.Path]::GetTempPath()) "wherein-win-stdin.bin"
     $rawBytes = [System.Text.Encoding]::UTF8.GetBytes("test build output`r`n") + [byte[]](0xFF, 0xFE) + [System.Text.Encoding]::UTF8.GetBytes("`r`nsecret redaction ANSI escape codes private keys`r`n")
-    [System.IO.File]::WriteAllBytes($tmpLog, $rawBytes)
-    $stdinOut = cmd /c "`"$BinPath`" -C `"$RepoRoot`" --list 5 --json < `"$tmpLog`"" 2>&1 | Out-String
-    $stdinExit = $LASTEXITCODE
-    Remove-Item $tmpLog -ErrorAction SilentlyContinue
+    $psi = [System.Diagnostics.ProcessStartInfo]::new($BinPath, '--list 5 --json')
+    $psi.WorkingDirectory = $RepoRoot
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    try {
+        $stdout = $proc.StandardOutput.ReadToEndAsync()
+        $stderr = $proc.StandardError.ReadToEndAsync()
+        $proc.StandardInput.BaseStream.Write($rawBytes, 0, $rawBytes.Length)
+        $proc.StandardInput.Close()
+        $proc.WaitForExit()
+        $stdinOut = $stdout.GetAwaiter().GetResult() + $stderr.GetAwaiter().GetResult()
+        $stdinExit = $proc.ExitCode
+    } finally {
+        $proc.Dispose()
+    }
     Log-Line "Piped non-UTF8 CRLF stdin --list 5 --json: exit=$stdinExit"
     if ($stdinExit -eq 0) {
         Log-Line ($stdinOut.TrimEnd())
@@ -461,9 +475,12 @@ if (Test-Path $BinPath) {
 }
 
 Write-Section "4. Synthetic Benchmarks (CLI + git-others + ripgrep + Peak RSS)"
-$Dir5k = Join-Path ([System.IO.Path]::GetTempPath()) "wherein-bench-5k"
-$Dir2k = Join-Path ([System.IO.Path]::GetTempPath()) "wherein-bench-2k-dense"
-
+# Never reuse an unrelated Git checkout or stale fixture from a previous run.
+$tempRoot = [System.IO.Path]::GetFullPath([System.IO.Path]::GetTempPath())
+$fixtureRoot = Join-Path $tempRoot ("wherein-bench-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $fixtureRoot -ErrorAction Stop | Out-Null
+$Dir5k = Join-Path $fixtureRoot "5k"
+$Dir2k = Join-Path $fixtureRoot "2k-dense"
 if ($py -and (Test-Path $BinPath)) {
     $pyExe = $py.Exe
     $pyArgs = @($py.Args)
@@ -581,6 +598,13 @@ if ($Trace) {
 
 Write-Section "Summary"
 Log-Line "Failed steps: $failed"
+$resolvedFixture = (Resolve-Path -LiteralPath $fixtureRoot -ErrorAction Stop).ProviderPath
+if ($resolvedFixture -eq $fixtureRoot -and
+    (Split-Path -Leaf $resolvedFixture) -match '^wherein-bench-[0-9a-f]{32}$' -and
+    -not ((Get-Item -LiteralPath $fixtureRoot).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    Remove-Item -LiteralPath $resolvedFixture -Recurse -Force -ErrorAction Stop
+}
+
 $ReportFull = Join-Path $RepoRoot $ReportPath
 [System.IO.File]::WriteAllLines($ReportFull, $Report, [System.Text.UTF8Encoding]::new($false))
 Write-Host ""

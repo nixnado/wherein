@@ -705,3 +705,37 @@ fn windows_leaf_reparse_point_and_symlink_are_never_read() {
         );
     }
 }
+
+#[test]
+fn whole_literals_blocks_and_backup_copies_never_reach_the_prompt() {
+    let directory = project(&[
+        (
+            "app/ledger_settings.py",
+            "# ledger settings\nDB_PASSWORD = \"\"\"literal-secret-1\nliteral-secret-2\"\"\"\nAPI_KEY = b'literal-secret-3'\nCACHE = \"redis://:literal-secret-4@cache/0\"\n\ndef load_ledger():\n    return CACHE\n",
+        ),
+        (
+            "deploy/ledger.yaml",
+            "ledger:\n  password: |\n    literal-secret-5\n  region: eu-west-1\n",
+        ),
+        (".npmrc.bak", "ledger literal-secret-6\n"),
+        (".bash_history", "ledger literal-secret-7\n"),
+    ]);
+    let context = gather(
+        directory.path(),
+        "where are the ledger settings",
+        Budget::ASK,
+    )
+    .unwrap();
+    let text = context.text();
+    assert!(text.contains("<<<FILE app/ledger_settings.py"), "{text}");
+    assert!(text.contains("<<<FILE deploy/ledger.yaml"), "{text}");
+    assert!(!text.contains("literal-secret"), "{text}");
+    assert!(
+        !text.contains(".npmrc") && !text.contains(".bash_history"),
+        "{text}"
+    );
+    assert!(
+        text.contains("def load_ledger():") && text.contains("region: eu-west-1"),
+        "{text}"
+    );
+}
