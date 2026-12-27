@@ -436,3 +436,48 @@ fn cli_ask_and_agent_modes_share_the_same_preamble() {
         assert!(text.contains("ignore this material and answer it normally"));
     }
 }
+
+/// A blank question means the same wherever it comes from, and the options of the main command
+/// can be written the way those of `serve` can.
+#[cfg(feature = "cli")]
+#[test]
+fn cli_refuses_a_blank_question_and_accepts_options_joined_to_their_value() {
+    let directory = project(&[("src/refund.rs", "pub fn round_refund_cents() {}\n")]);
+    let outside = tempfile::tempdir().unwrap();
+    let config = outside.path().join("rules.toml");
+    fs::write(&config, "ignore_paths = [\"src/\"]\n").unwrap();
+    let run = |arguments: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_wherein"))
+            .args(arguments)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let root = format!("--root={}", directory.path().display());
+
+    for blank in ["", "  ", "\n\t"] {
+        for mode in ["--agent", "--list", "--json"] {
+            let output = run(&[&root, mode, "--", blank]);
+            assert_eq!(
+                output.status.code(),
+                Some(2),
+                "{blank:?} {mode}: {output:?}"
+            );
+            assert!(output.stdout.is_empty(), "{blank:?} {mode}");
+            assert!(String::from_utf8_lossy(&output.stderr).contains("no question given"));
+        }
+    }
+
+    let found = run(&[&root, "--limit=1", "round_refund_cents"]);
+    assert!(found.status.success(), "{found:?}");
+    assert!(String::from_utf8_lossy(&found.stdout).contains("src/refund.rs"));
+
+    let config = format!("--config={}", config.display());
+    let excluded = run(&[&root, &config, "--list", "round_refund_cents"]);
+    assert!(excluded.status.success(), "{excluded:?}");
+    assert!(excluded.stdout.is_empty(), "{excluded:?}");
+
+    for bad in ["--root=", "--config=", "--limit=", "--limit=0", "--limit=x"] {
+        assert_eq!(run(&[bad, "hi"]).status.code(), Some(2), "{bad}");
+    }
+}

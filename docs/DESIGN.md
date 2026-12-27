@@ -24,9 +24,17 @@ See the [usage guide](USAGE.md) for arguments, configuration and Rust examples.
    to ranking. A file or folder whose whole name is words of the question gains weight. Test files
    and snapshots weigh less unless the question is about tests or names the file, and a leading
    subject such as `zha:` or `fix(zha):` narrows the question when the project has that path.
+   Two plain words in a row are also tried as one name, so "state machine" finds the definition of
+   `StateMachine` or `state_machine`. That guess counts only for a definition with exactly that
+   name, never for text, paths or questions about tests. A sentence that only says how to reply,
+   such as "Answer in two sentences with the file path.", adds no terms.
 4. **Active-set link propagation**: Files that define or reference rare names used by matching
    files receive a bounded neighbor boost computed strictly over the active matching set. Only
    files with direct evidence of their own are ever attached as file contents.
+
+On a large repository the map sent with a question lists one line per top folder with the file
+counts of its largest subfolders, instead of a line per nested folder, and says how much it leaves
+out.
 
 For example, a query about refund rounding can match a definition of
 `round_refund_cents` and point to callers that use it. A conceptual question with no shared
@@ -53,16 +61,26 @@ narrow the search when needed.
   outside the project. On Windows, parent directory reparse points are checked before opening the
   file (best-effort without Unix `openat` directory handles, so a concurrent directory swap race is
   not prevented).
-- **Output redaction and prompt hygiene**: 54 built-in redaction rules (PEM and PGP private keys,
-  AWS/GitHub/GitLab/OpenAI/Anthropic/Slack/Google/npm/Stripe/PyPI/Hugging Face/SendGrid/Vault/DigitalOcean/Shopify/Postman/Twilio/Atlassian/Grafana/Linear/Doppler/Docker/RubyGems/Tailscale/Groq/xAI/Perplexity/Notion/Figma/Sentry/Supabase/Databricks/Telegram/Replicate
-  tokens, age identities, Google OAuth tokens and client secrets, Stripe webhook secrets, JWTs, Slack and Discord webhooks,
+- **Output redaction and prompt hygiene**: 76 built-in redaction rules (PEM and PGP private keys,
+  AWS/GitHub/GitLab/OpenAI/Anthropic/Slack/Google/npm/Stripe/PyPI/Hugging Face/SendGrid/Vault/DigitalOcean/Shopify/Postman/Twilio/Atlassian/Grafana/Linear/Doppler/Docker/RubyGems/Tailscale/Groq/xAI/Perplexity/Notion/Figma/Sentry/Supabase/Databricks/Telegram/Replicate/New Relic/PlanetScale/EasyPost/Square/HubSpot/Fly.io/1Password/Bedrock/Typeform
+  tokens, age identities, PuTTY private keys, Google OAuth tokens and client secrets, Stripe webhook secrets, JWTs, Slack and Discord webhooks,
   authorization headers, bare `Bearer` tokens, URL passwords, and code-aware sensitive values:
   assignments in snake, kebab, dotted, camelCase and PascalCase (`SECRET_KEY`, `dbPassword`,
-  `AccountKey`, `pwd`), Go `:=` and Ruby `||=`, `String::from("...")`, quoted keys in calls,
+  `AccountKey`, `pwd`), also private, nested, numbered and per environment (`_password`,
+  `SMTP__PASSWORD`, `API_KEY_2`, `DB_PASSWORD_PROD`), Go `:=` and Ruby `||=`, `String::from("...")`, declarations with a type or
+  a size (`API_KEY: &str = "..."`, `var token string = "..."`, `char password[] = "..."`),
+  comparisons and hash entries, defaults (`${DB_PASSWORD:-...}`, `env.DB_PASSWORD || "..."`), calls
+  (`setPassword("...")`), a name with its value (`name: DB_PASSWORD`, `value: ...`), SQL
+  (`IDENTIFIED BY '...'`), C `#define`, Dockerfile `ENV`, `setx` and `setenv` lines, quoted keys in calls,
   hashes and subscripts (`define('DB_PASSWORD', '...')`, `os.environ["API_KEY"] = "..."`,
   `'password' => '...'`), YAML block scalars (`password: |`), and markup such as `<password>...</password>`; the whole
-  string literal is replaced, including triple-quoted, prefixed, raw, escaped and `+`-joined strings;
-  bare `Authorization` and `Cookie` header values, `--password value` and `curl -u user:value`) replace matches with
+  string literal is replaced, including triple-quoted, prefixed, raw, escaped and `+`-joined strings and
+  templates with text of their own (`` `secret${x}` ``, but not `` `${header}.${body}` ``),
+  also when they go on over lines or an outline shows only their first line;
+  bare `Authorization` and `Cookie` header values, `--password value`, `curl -u user:value`,
+  `mysql -pvalue`, `docker login -p value`, `mongosh -p value`, `sqlcmd -P value`, `sshpass -p value`,
+  `redis-cli -a value`, PowerShell `ConvertTo-SecureString "..."`, XML CDATA
+  sections, and the `sig=` of a signed URL; commands also as `curl.exe` or a quoted path) replace matches with
   `[redacted]` across attached excerpts, the project map, outlines, and reasons, gated by
   a single-pass Teddy SIMD `aho-corasick` prefilter so clean files pay no regex compilation cost.
   ANSI escape codes, control characters, invisible Unicode Tag smuggling (`U+E0000..=U+E007F`),
@@ -80,8 +98,13 @@ narrow the search when needed.
 Credential filters and redaction rules can miss unfamiliar formats and file names.
 For example, a name that ends only in `key` (`STRIPE_KEY`, `cache_key`) is not treated as
 sensitive, because most such names are not secrets. In Go and Ruby code only a quoted value after
-`:=` or `||=` is redacted. Unquoted command-line values and header values are redacted only when
-they look generated (letters and digits together), so `--password letmein` passes through. The
+`:=` or `||=` is redacted. Unquoted command-line values and header values, and strings that a
+sensitive name is compared with, mapped to, falls back to or is called with (`token == "..."`,
+`token || "..."`, `setToken("...")`), are redacted only when they look
+generated (letters and digits together), so `--password letmein` passes through. An empty string, a
+name left without a value, and a reference to another variable (`token = self.token`,
+`connect(password=password)`) stay readable. Lists of secrets (`passwords = ["..."]`), Terraform
+variable defaults and values on the line after `(` are not recognized. The
 paths in `--list` and JSON path fields are printed as they are so tools can open them (the prompt
 text redacts them).
 You are solely responsible for reviewing any context produced by `wherein` before sending

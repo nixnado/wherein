@@ -88,6 +88,62 @@ fn dir_is_empty(path: &Path) -> bool {
     fs::read_dir(path).expect("read_dir").next().is_none()
 }
 
+/// The forms that once passed through, in every kind of output there is.
+#[test]
+fn no_output_mode_shows_a_secret() {
+    let directory = project(&[
+        (
+            "quokka/quokka.js",
+            "export const password = `hunter2!${tenant}`;\nexport const apiKey = `hunter2!\\${x}`;\nexport function quokka() {}\n",
+        ),
+        (
+            "quokka/quokka.ps1",
+            "function quokka {\r\n  curl.exe -u alice:hunter2!\r\n  & \"C:\\bin\\mysql.exe\" -phunter2!\r\n}\r\n",
+        ),
+        (
+            "quokka/quokka_lines.js",
+            "export const password = `one hunter2 a\ntwo hunter2`;\nexport function quokkaLines() {}\n",
+        ),
+        (
+            "quokka/quokka.rs",
+            "pub const PASSWORD: &str = \"one hunter2 a\ntwo hunter2\";\npub const API_KEY: &str = r#\"one hunter2 a\ntwo\"#;\npub fn quokka() {}\n",
+        ),
+        (".id_rsa.swp", "quokka hunter2 swap\n"),
+        (".rclone.conf.swp", "quokka hunter2 swap\n"),
+    ]);
+    let root = directory.path();
+    let question = "quokka.js quokka.ps1 quokka password apiKey";
+    let mut outputs = Vec::new();
+    for mode in [
+        &[][..],
+        &["--json"],
+        &["--agent"],
+        &["--agent", "--json"],
+        &["--list=100"],
+        &["--list=100", "--json"],
+    ] {
+        outputs.push(run_cold(root, &[mode, &[question]].concat()));
+        // Each file alone, so that its outline is shown whatever else there is.
+        for name in ["quokka.js", "quokka_lines.js", "quokka.ps1", "quokka.rs"] {
+            let output = run_cold(root, &[mode, &[name]].concat());
+            assert!(!output.contains("hunter2"), "{name} {mode:?}: {output}");
+        }
+    }
+    assert!(outputs[0].contains("[redacted]"), "{}", outputs[0]);
+    let mut session = StdioSession::spawn(&[], &[]);
+    for mode in ["ask", "agent"] {
+        let answer = session.query(&json!({"root": root, "question": question, "mode": mode}));
+        assert_eq!(answer["ok"], true, "{answer}");
+        outputs.push(answer.to_string());
+    }
+    session.finish();
+    for output in outputs {
+        assert!(output.contains("quokka.js"), "{output}");
+        assert!(!output.contains("hunter2"), "{output}");
+        assert!(!output.contains(".swp"), "{output}");
+    }
+}
+
 #[test]
 fn stdio_session_zero_disk_writes_and_cold_parity() {
     let directory = project(&[

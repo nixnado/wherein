@@ -119,26 +119,61 @@ fn is_code_or_doc_extension(ext: &str) -> bool {
 
 #[inline]
 fn is_credential_name(name: &str) -> bool {
-    names_a_credential(name) || {
-        let original = without_backup_suffix(name);
-        original.len() < name.len() && names_a_credential(original)
-    }
+    names_a_credential(name) || is_backup_of(name, names_a_credential)
+}
+
+/// Whether `name` is a backup copy of a file whose name `is_known`.
+fn is_backup_of(name: &str, is_known: fn(&str) -> bool) -> bool {
+    let original = backup_original(name);
+    // An editor puts a dot before a name that has none: `.id_rsa.swp` is of `id_rsa`.
+    original.len() < name.len()
+        && (is_known(original) || original.strip_prefix('.').is_some_and(is_known))
 }
 
 /// The name of the file that `name` is a backup copy of, as an editor or a person leaves beside
-/// the original: `server.pem` for `server.pem.bak`, `server.pem~` or `.server.pem.swp`.
-fn without_backup_suffix(name: &str) -> &str {
+/// the original: `server.pem` for `server.pem.bak`, `server.pem~` or `#server.pem#`. A dot that the
+/// editor put before it is kept.
+fn backup_original(name: &str) -> &str {
     const SUFFIXES: &[&str] = &[
-        ".bak", ".backup", ".old", ".orig", ".save", ".swp", ".tmp", "~",
+        ".bak",
+        ".backup",
+        ".old",
+        ".orig",
+        ".save",
+        ".tmp",
+        ".kate-swp",
+        ".swpx",
+        ".un~",
+        "~",
     ];
-    let mut original = name;
+    // Emacs: `#name#` holds unsaved changes and `.#name` is a lock. macOS: `._name` holds the
+    // attributes of a file on a disk that cannot.
+    let mut original = name
+        .strip_prefix(".#")
+        .or_else(|| name.strip_prefix("._"))
+        .or_else(|| name.strip_prefix('#')?.strip_suffix('#'))
+        .unwrap_or(name);
     while let Some(shorter) = SUFFIXES
         .iter()
         .find_map(|suffix| original.strip_suffix(suffix))
+        .or_else(|| without_swap_suffix(original))
+        .or_else(|| without_backup_number(original))
     {
         original = shorter;
     }
     original
+}
+
+/// `name` without the ending of a Vim swap file: `.swp`, then `.swo` down to `.swa`, or `.swx`.
+fn without_swap_suffix(name: &str) -> Option<&str> {
+    let (original, ending) = name.rsplit_once('.')?;
+    matches!(ending.as_bytes(), [b's', b'w', b'a'..=b'p' | b'x']).then_some(original)
+}
+
+/// `name` without the ending of a numbered backup, `.~1`, whose last `~` is already gone.
+fn without_backup_number(name: &str) -> Option<&str> {
+    let (original, number) = name.rsplit_once(".~")?;
+    (!number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())).then_some(original)
 }
 
 fn names_a_credential(name: &str) -> bool {
@@ -354,8 +389,9 @@ fn is_generated_name(name: &str) -> bool {
 /// Credential files that only their folder identifies, such as the GitHub CLI's `gh/hosts.yml`.
 #[inline]
 fn is_credential_path(lower: &str) -> bool {
-    let original = without_backup_suffix(lower);
-    original == "gh/hosts.yml" || original.ends_with("/gh/hosts.yml")
+    let (folder, name) = lower.rsplit_once('/').unwrap_or(("", lower));
+    let is_named = |name: &str| name == "hosts.yml";
+    (folder == "gh" || folder.ends_with("/gh")) && (is_named(name) || is_backup_of(name, is_named))
 }
 
 fn credential_like_lower(lower: &str) -> bool {
@@ -633,7 +669,23 @@ mod tests {
             ".netrc.orig",
             "home/.pgpass.bak.old",
             "tls/.server.key.swp",
+            // An editor puts a dot before a name that has none, so it is not the credential's own.
+            ".id_rsa.swp",
+            "home/.rclone.conf.swp",
+            ".credentials.json.swo",
+            ".id_ed25519.swn",
+            ".token.json.swx",
+            ".id_rsa.un~",
+            ".rclone.conf.kate-swp",
+            "#id_rsa#",
+            "home/#rclone.conf#",
+            ".#kubeconfig",
+            "._id_rsa",
+            "._.npmrc",
+            "tls/server.pem.~12~",
             ".config/gh/hosts.yml.bak",
+            ".config/gh/.hosts.yml.swp",
+            "gh/#hosts.yml#",
             // Shell and database client histories, which hold typed passwords.
             ".bash_history",
             "home/.psql_history",
@@ -662,6 +714,7 @@ mod tests {
             "config/application-prod.yml",
             "build/settings.xml",
             "src/gh/hosts.rs",
+            "ansible/.hosts.yml.swp",
             "src/main.rs.bak",
             "docs/notes.md~",
             "src/shell_history.rs",
@@ -669,6 +722,16 @@ mod tests {
             "src/rclone.go",
             ".bak",
             "~",
+            "#",
+            "##",
+            "src/.main.rs.swp",
+            "docs/.notes.md.un~",
+            "#main.rs#",
+            ".#main.rs",
+            "._main.rs",
+            "game.swf",
+            "docs/notes.md.~1~",
+            "docs/#channel",
         ] {
             assert!(!credential_like(ordinary), "{ordinary}");
         }

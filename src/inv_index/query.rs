@@ -11,15 +11,14 @@ use crate::{
     Budget, Config, Ranked, Selection,
     context::{self, RankedItem},
     rank::{
-        self, B, CONTENT_EVIDENCE, DEFINITION_MATCH, EXACT_DEFINITION, FIELD_EVIDENCE, FOCUS_BOOST,
-        K1, MAX_TERMS, NAMED, NAMED_BY_FILE_NAME, PATH_MATCH, Query, Reason, Scratch, hits,
-        in_focus, is_doc_path, is_noisy_test_def_name, mentions,
+        self, B, CONTENT_EVIDENCE, FIELD_EVIDENCE, FOCUS_BOOST, K1, MAX_TERMS, PATH_MATCH, Query,
+        Reason, Scratch, hits, in_focus, is_doc_path, is_name_char, is_noisy_test_def_name,
     },
 };
 
 use super::{
     BaseIndex, CandidateAccum, DeltaEntry, InvertedIndex, MAX_OWNERS, QueryScratch, ScannedKind,
-    ScoredDoc, fnv1a_64, is_mention_word_char, read_varint,
+    ScoredDoc, fnv1a_64, read_varint,
 };
 
 impl InvertedIndex {
@@ -351,16 +350,16 @@ impl InvertedIndex {
             path_rarity[t] = rarity(path_count[t]);
             definition_rarity[t] = rarity(def_count[t]);
         }
+        query.drop_joined(&mut idf);
+        query.drop_joined(&mut path_rarity);
 
         // --- 7. Score base candidates in-place (avoid moving 144-byte CandidateAccum structs!) ---
         let mut active_base: Vec<(u32, f64, u32)> = Vec::with_capacity(scratch.candidates.len());
         for (cand_idx, cand) in scratch.candidates.iter().enumerate() {
             let doc_id = cand.doc_id;
             let mut score = 0.0;
-            if cand.named_kind == 2 {
-                score += NAMED;
-            } else if cand.named_kind == 1 {
-                score += NAMED_BY_FILE_NAME;
+            if let Some(by) = cand.named {
+                score += by.weight();
             }
             let mut pmask = cand.path_mask;
             while pmask != 0 {
@@ -372,12 +371,8 @@ impl InvertedIndex {
             while dmask != 0 {
                 let t = dmask.trailing_zeros() as usize;
                 dmask &= dmask - 1;
-                let base_w = if (cand.def_exact_mask & (1u32 << t)) != 0 {
-                    EXACT_DEFINITION
-                } else {
-                    DEFINITION_MATCH
-                };
-                score += base_w * definition_rarity[t];
+                let exact = (cand.def_exact_mask & (1u32 << t)) != 0;
+                score += query.definition_weight(t, exact, definition_rarity[t]);
             }
             let doc_len_raw = base.lengths[doc_id as usize];
             if doc_len_raw != u32::MAX {
@@ -395,7 +390,7 @@ impl InvertedIndex {
                 score += content_weight * content;
             }
             let path = base.path(doc_id);
-            score = query.path_prior(path, cand.named_kind != 0, score);
+            score = query.path_prior(path, cand.named.is_some(), score);
             if !focus.is_empty() && in_focus(path, focus) {
                 score += FOCUS_BOOST;
             }
@@ -418,7 +413,6 @@ impl InvertedIndex {
             } else {
                 scratch.path_lower.push_str(&entry.path.to_lowercase());
             }
-            let file_name = scratch.path_lower.rsplit('/').next().unwrap_or_default();
             let mut score = 0.0;
             let mut best: Option<(f64, Reason)> = None;
             let mut consider = |weight: f64, why: Reason| {
@@ -426,15 +420,10 @@ impl InvertedIndex {
                     best = Some((weight, why));
                 }
             };
-            let mut named = false;
-            if query.lower.contains(scratch.path_lower.as_str()) {
-                named = true;
-                score += NAMED;
-                consider(NAMED, Reason::Named);
-            } else if mentions(&query.lower, file_name) {
-                named = true;
-                score += NAMED_BY_FILE_NAME;
-                consider(NAMED_BY_FILE_NAME, Reason::Named);
+            let named = query.named_by(&scratch.path_lower);
+            if let Some(by) = named {
+                score += by.weight();
+                consider(by.weight(), Reason::Named);
             }
             let mut pmask = dh.hits.path;
             while pmask != 0 {
@@ -449,12 +438,7 @@ impl InvertedIndex {
             let doc_file = is_doc_path(&scratch.path_lower);
             for (t, name, exact) in &dh.hits.definition {
                 let t = usize::from(*t);
-                let base_w = if *exact {
-                    EXACT_DEFINITION
-                } else {
-                    DEFINITION_MATCH
-                };
-                let weight = base_w * definition_rarity[t];
+                let weight = query.definition_weight(t, *exact, definition_rarity[t]);
                 score += weight;
                 if weight >= FIELD_EVIDENCE {
                     if doc_file {
@@ -492,7 +476,7 @@ impl InvertedIndex {
                     );
                 }
             }
-            score = query.path_prior(&entry.path, named, score);
+            score = query.path_prior(&entry.path, named.is_some(), score);
             if !focus.is_empty() && in_focus(&entry.path, focus) {
                 score += FOCUS_BOOST;
             }
@@ -1289,8 +1273,7 @@ fn partition_field_keys(base: &BaseIndex, lo: usize, hi: usize, target: &[u8]) -
     l - lo
 }
 
-/// Finds all base docs matching `NAMED` (`question.lower.contains(path_lower)`) or
-/// `NAMED_BY_FILE_NAME` (`mentions(&question.lower, file_name)`) in O(query_len).
+/// Finds all base docs the question names, as `Query::named_by` decides, in O(query_len).
 fn find_named_base_docs(
     base: &BaseIndex,
     query: &Query,
@@ -1315,19 +1298,8 @@ fn find_named_base_docs(
         } else {
             scratch.path_lower.push_str(&path.to_lowercase());
         }
-        let file_name = scratch.path_lower.rsplit('/').next().unwrap_or_default();
-        let kind = if q.contains(scratch.path_lower.as_str()) {
-            2
-        } else if mentions(q, file_name) {
-            1
-        } else {
-            0
-        };
-        if kind != 0 {
-            let cand = scratch.candidate_mut(epoch, doc_id);
-            if kind > cand.named_kind {
-                cand.named_kind = kind;
-            }
+        if let named @ Some(_) = query.named_by(&scratch.path_lower) {
+            scratch.candidate_mut(epoch, doc_id).named = named;
         }
     };
 
@@ -1359,7 +1331,7 @@ fn find_named_base_docs(
 
     // Split only on characters excluded from normal basename hashing (whitespace, `/`, `\`, quotes,
     // `:`) so filenames containing brackets/parens/punctuation (like `[id].tsx`, `[...slug].ts`)
-    // stay intact, then probe every sub-slice bounded by `!is_mention_word_char` (matching
+    // stay intact, then probe every sub-slice bounded by `!is_name_char` (matching
     // `**Dockerfile**`, `@Dockerfile`, `(foo.rs, bar.rs)`, `([id].tsx)`, etc. identically to cold
     // `rank::mentions`).
     let mut start = 0usize;
@@ -1383,7 +1355,7 @@ fn find_named_base_docs(
             let mut bounds: Vec<usize> = Vec::with_capacity(16);
             bounds.push(0);
             for (off, ch) in chunk.char_indices() {
-                if !is_mention_word_char(ch) {
+                if !is_name_char(ch) {
                     if off > 0 && *bounds.last().unwrap() != off {
                         bounds.push(off);
                     }
@@ -1445,10 +1417,8 @@ fn reconstruct_base_reason<'a>(
             best = Some((weight, why));
         }
     };
-    if cand.named_kind == 2 {
-        consider(NAMED, Reason::Named);
-    } else if cand.named_kind == 1 {
-        consider(NAMED_BY_FILE_NAME, Reason::Named);
+    if let Some(by) = cand.named {
+        consider(by.weight(), Reason::Named);
     }
     let mut pmask = cand.path_mask;
     while pmask != 0 {
@@ -1465,12 +1435,7 @@ fn reconstruct_base_reason<'a>(
         let h = hits(path, def_slices, query, rank_scratch);
         for (term_index, name, exact) in h.definition {
             let t = usize::from(term_index);
-            let base_w = if exact {
-                EXACT_DEFINITION
-            } else {
-                DEFINITION_MATCH
-            };
-            let weight = base_w * definition_rarity[t];
+            let weight = query.definition_weight(t, exact, definition_rarity[t]);
             if weight >= FIELD_EVIDENCE {
                 if doc_file {
                     consider(weight + 0.25, Reason::Heading(name));
