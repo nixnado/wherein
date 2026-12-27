@@ -515,6 +515,11 @@ fn qualified_action_outweighs_incidental_task_instructions() {
     let mut cached = wherein::Workspace::open(directory.path()).unwrap();
     let cold = gather(directory.path(), task, Budget::AGENT).unwrap();
     assert!(cold.map_bytes() <= Budget::AGENT.map);
+    assert!(!cold.seeds().is_empty());
+    for seed in cold.seeds() {
+        let entry = format!("{}\n  ({})\n", seed.path, seed.reason);
+        assert!(cold.text().contains(&entry), "missing {entry}");
+    }
     assert_eq!(
         cold.text().matches("its path matches").count(),
         cold.seeds()
