@@ -278,13 +278,6 @@ const GUARDED_PREFIXES: &[(usize, &[u8], usize)] = &[
     (10, b"eyJ", 26),
     (14, b"hf_", 20),
     (15, b"SG.", 66),
-    (35, b"gsk_", 40),
-    (36, b"xai-", 60),
-    (38, b"ntn_", 40),
-    (41, b"sbp_", 40),
-    (42, b"pplx-", 40),
-    (43, b"dapi", 32),
-    (45, b"r8_", 37),
 ];
 
 /// Reports the start and end of every span of a text to replace, in order.
@@ -312,12 +305,41 @@ fn rule(index: usize) -> &'static Regex {
     LAZY_RULES[index].get_or_init(|| Regex::new(PATTERNS[index]).expect("a fixed pattern"))
 }
 
+/// Conservative union of the tail alphabets of provider rules 30 through 45.
+fn has_token_tail(index: usize, bytes: &[u8]) -> bool {
+    // Minimum bytes after each marker in PATTERNS[30..=45].
+    const MIN_TAIL: [usize; 16] = [
+        20, 50, 24, 48, 24, 40, 60, 24, 40, 40, 40, 40, 40, 32, 33, 37,
+    ];
+    bytes.get(..MIN_TAIL[index - 30]).is_some_and(|tail| {
+        tail.iter()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-/=+".contains(b))
+    })
+}
+
 /// Returns a bitmask of fixed-shape rules (`0..FIXED_RULE_COUNT`) whose mandatory literal marker
 /// appears in `bytes`. If bit `i` is `0`, `PATTERNS[i]` is guaranteed not to match `bytes`.
 fn candidate_rules(bytes: &[u8]) -> u64 {
     let mut mask = 0u64;
-    for found in PREFILTER.find_iter(bytes) {
-        mask |= 1u64 << PREFILTER_NEEDLES[found.pattern().as_usize()].1;
+    for found in PREFILTER.find_overlapping_iter(bytes) {
+        let index = PREFILTER_NEEDLES[found.pattern().as_usize()].1;
+        let bit = 1u64 << index;
+        if mask & bit != 0 {
+            continue;
+        }
+        // Check the boundary and tail at the same occurrence. A standalone marker in
+        // documentation and an unrelated embedded prefix must not trigger compilation.
+        if (30..=45).contains(&index) {
+            let start = found.start();
+            // Telegram's marker follows digits inside the token, unlike the other prefixes.
+            if index != 44 && start > 0 && scanners::is_ascii_word_u(bytes[start - 1]) {
+                continue;
+            }
+            if !has_token_tail(index, &bytes[found.end()..]) {
+                continue;
+            }
+        }
+        mask |= bit;
     }
     for &(index, prefix, min_tail) in GUARDED_PREFIXES {
         let bit = 1u64 << index;
@@ -412,6 +434,68 @@ mod tests {
     const GITHUB: &str = "ghp_0123456789abcdefghijABCDEFGHIJ012345";
     const OPENAI: &str = "sk-proj-abcdefghijklmnopqrstuvwxyz012345";
     const JWT: &str = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnop";
+
+    #[test]
+    fn authorization_prefilter_preserves_case_and_separator_matching() {
+        let reference =
+            Regex::new(r#"(?i-u:authorization)["']?[\x09-\x0A\x0C\x0D ]*[:=]"#).unwrap();
+        for prefix in ["", "z", "zzZ", "λ", "authorizationX", "zz authorization"] {
+            for key in [
+                "AUTHORIZATION",
+                "authoriZation",
+                "authorisation",
+                "authorization",
+            ] {
+                for suffix in [": v", "' = v", "\"\t: v", "x: v", " ", "\n= v"] {
+                    let text = format!("{prefix}{key}{suffix}");
+                    assert_eq!(
+                        may_match_auth_header(text.as_bytes()),
+                        reference.is_match(&text),
+                        "{text}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn provider_tail_guard_matches_reference_and_skips_isolated_markers() {
+        let reference = Regex::new(r"\A[A-Za-z0-9_.+/=-]{20}").unwrap();
+        for len in [19, 20, 21] {
+            let mut tail = vec![b'a'; len];
+            for byte in 0..=127 {
+                tail[18] = byte;
+                assert_eq!(
+                    has_token_tail(30, &tail),
+                    reference.is_match(std::str::from_utf8(&tail).unwrap()),
+                    "{tail:?}"
+                );
+            }
+        }
+        for &(marker, index) in PREFILTER_NEEDLES {
+            if (30..=45).contains(&index) {
+                let input = format!(
+                    "{:?} {}",
+                    std::str::from_utf8(marker).unwrap(),
+                    "a".repeat(80)
+                );
+                assert_eq!(
+                    candidate_rules(input.as_bytes()) & (1 << index),
+                    0,
+                    "{input}"
+                );
+            }
+        }
+        let mixed = format!("xai- maxai-{}", "a".repeat(60));
+        assert_eq!(candidate_rules(mixed.as_bytes()) & (1 << 36), 0);
+        for sample in [
+            format!("glrt-{}", "._-a".repeat(5)),
+            format!("sntrys_{}", "+/=_-".repeat(8)),
+        ] {
+            let input = format!("prefix 'glrt-' 'sntrys_' {sample}");
+            assert_eq!(secrets(&input), "prefix 'glrt-' 'sntrys_' [redacted]");
+        }
+    }
 
     #[test]
     fn credential_shaped_values_are_replaced_and_their_surroundings_kept() {

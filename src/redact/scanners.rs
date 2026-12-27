@@ -126,13 +126,10 @@ pub(super) fn may_match_auth_header(bytes: &[u8]) -> bool {
     if bytes.len() < NEEDLE.len() + 2 {
         return false;
     }
-    let mut at = 0;
+    // Search for the rarer 'z' so ordinary source words containing 'a' need no comparison.
+    const Z: usize = b"authori".len();
     let end = bytes.len() - NEEDLE.len();
-    while at < end {
-        let Some(offset) = memchr::memchr2(b'a', b'A', &bytes[at..end]) else {
-            return false;
-        };
-        let pos = at + offset;
+    for pos in memchr::memchr2_iter(b'z', b'Z', &bytes[Z..Z + end]) {
         if bytes[pos..pos + NEEDLE.len()].eq_ignore_ascii_case(NEEDLE) {
             let mut next = pos + NEEDLE.len();
             if matches!(bytes.get(next), Some(b'"' | b'\'')) {
@@ -145,7 +142,6 @@ pub(super) fn may_match_auth_header(bytes: &[u8]) -> bool {
                 return true;
             }
         }
-        at = pos + 1;
     }
     false
 }

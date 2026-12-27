@@ -6,7 +6,7 @@ Nothing here is meant to put other tools down. Several tools do things `wherein`
 
 **Jump to:** [Quick guide](#quick-guide-when-to-choose-which-tool) · [1. Cross-platform performance](#1-cross-platform-performance) · [2. Real repositories & monorepo](#2-real-repositories-and-monorepo-relevance) · [3. Safety on untrusted repos](#3-safety-on-an-untrusted-repository) · [4. Output & multi-query comparison](#4-output-and-multi-query-comparison) · [5. Reproducibility & environments](#5-reproducibility-and-environments)
 
-> **Measurement baseline:** All `wherein` timings use the **default configuration** (no `--config` file; built-in filters and 54 redaction rules) with files warm in the OS page cache (best of 15 runs unless median is noted). Token counts are rough estimates (`bytes / 4`), and binary/repo sizes use binary MiB (`1024^2` bytes) with decimal MB noted where helpful. See [Section 5](#5-reproducibility-and-environments) for exact host/toolchain details and reproduction commands.
+> **Measurement baseline:** All `wherein` timings use the **default configuration** of the version tested (no `--config` file) with files warm in the OS page cache (best of 15 runs unless median is noted). Earlier releases used fewer than the current 54 redaction rules. Token counts are rough estimates (`bytes / 4`), and binary/repo sizes use binary MiB (`1024^2` bytes) with decimal MB noted where helpful. See [Section 5](#5-reproducibility-and-environments) for exact host/toolchain details and reproduction commands.
 
 ---
 
