@@ -739,3 +739,136 @@ fn whole_literals_blocks_and_backup_copies_never_reach_the_prompt() {
         "{text}"
     );
 }
+
+#[test]
+fn a_secret_in_a_typed_declaration_never_reaches_any_output() {
+    let directory = project(&[
+        (
+            "src/quokka.rs",
+            "pub const API_KEY: &str = \"hunter2-rust\";\npub fn quokka() {}\n",
+        ),
+        (
+            "src/quokka.ts",
+            "export const authToken: string = 'hunter2-ts';\nexport function quokka() {}\n",
+        ),
+        (
+            "quokka/quokka.py",
+            "DB_PASSWORD: str = \"hunter2-py\"\ndef quokka(password: str = \"hunter2-arg\"): pass\n",
+        ),
+    ]);
+    let question = "how does quokka use the api key and password";
+    let mut workspace = wherein::Workspace::open(directory.path()).unwrap();
+    for budget in [Budget::ASK, Budget::AGENT] {
+        let cold = gather(directory.path(), question, budget).unwrap();
+        let warm = workspace.gather(Files::Git, question, budget).unwrap();
+        assert_eq!(cold, warm);
+        assert!(!cold.text().contains("hunter2"), "{}", cold.text());
+        for seed in cold.seeds() {
+            assert!(!seed.reason.contains("hunter2"), "{seed:?}");
+        }
+    }
+    let sent = gather(directory.path(), question, Budget::ASK).unwrap();
+    assert!(
+        sent.text()
+            .contains("pub const API_KEY: &str = [redacted];"),
+        "the declaration itself stays readable: {}",
+        sent.text()
+    );
+}
+
+/// Forms from real deployments, through the cold and the cached path: every secret goes, and the
+/// lines that only look like one stay as they are.
+#[test]
+fn deployment_secrets_are_replaced_and_code_around_them_is_kept() {
+    let directory = project(&[
+        (
+            "deploy/quokka.yaml",
+            "kind: Quokka\nenv:\n  - name: DB_PASSWORD\n    value: hunter2-k8s\n  - name: DB_HOST\n    value: quokka-db\n  - name: API_KEY\n    valueFrom: quokka-ref\n",
+        ),
+        (
+            "quokka/client.py",
+            "class Quokka:\n    def __init__(self, password):\n        self._password = password\n        self._token = \"hunter2-field\"\n        if not self._token:\n            return\n        connect(password=self._password, retries=3)\n",
+        ),
+        (
+            "quokka/quokka_settings.txt",
+            "SMTP__PASSWORD=hunter2-nested\r\nDB_PASSWORD=\r\nQUOKKA_HOST=localhost\r\nDB_PASSWORD_PROD=hunter2-prod\r\n",
+        ),
+    ]);
+    let question = "quokka client.py quokka.yaml quokka_settings.txt";
+    let mut workspace = wherein::Workspace::open(directory.path()).unwrap();
+    let cold = gather(directory.path(), question, Budget::ASK).unwrap();
+    let warm = workspace.gather(Files::Git, question, Budget::ASK).unwrap();
+    assert_eq!(cold, warm);
+    let text = cold.text();
+    assert_eq!(cold.attached().len(), 3, "{text}");
+    assert!(!text.contains("hunter2"), "{text}");
+    for kept in [
+        "value: quokka-db",
+        "valueFrom: quokka-ref",
+        "self._password = password",
+        "            return\n",
+        "connect(password=self._password, retries=3)",
+        "QUOKKA_HOST=localhost",
+        "DB_PASSWORD_PROD=[redacted]",
+    ] {
+        assert!(text.contains(kept), "{kept} is missing: {text}");
+    }
+}
+
+/// Windows, Ansible, make, Oracle and signed-URL secrets, on the way through the whole program.
+#[test]
+fn provisioning_secrets_are_replaced_and_the_commands_around_them_are_kept() {
+    let signature = "hunter2Sig-_%2Fxyz456abcDEF123xyz456abcDEF123xyz4%3D";
+    let script = format!(
+        "# quokka\r\n$pw = ConvertTo-SecureString \"hunter2-ps\" -AsPlainText -Force\r\n\
+         $ok = ConvertTo-SecureString $env:PW -AsPlainText\r\n\
+         curl \"https://q.blob.core.windows.net/c?sv=2020&sig={signature}&se=1\"\r\n"
+    );
+    let directory = project(&[
+        ("quokka/provision.ps1", script.as_str()),
+        (
+            "quokka/hosts.ini",
+            "[quokka]\nq1 ansible_ssh_pass=hunter2-ssh ansible_become_pass=hunter2-sudo\n",
+        ),
+        (
+            "quokka/quokka.mk",
+            "DB_PASSWORD ?= hunter2-make\nDB_HOST ?= quokka-db\nTOKEN ?= $(shell pass quokka)\n",
+        ),
+    ]);
+    let question = "quokka provision.ps1 hosts.ini quokka.mk";
+    let context = gather(directory.path(), question, Budget::ASK).unwrap();
+    let text = context.text();
+    assert_eq!(context.attached().len(), 3, "{text}");
+    assert!(!text.contains("hunter2"), "{text}");
+    for kept in [
+        "ConvertTo-SecureString [redacted] -AsPlainText -Force",
+        "ConvertTo-SecureString $env:PW -AsPlainText",
+        "sig=[redacted]&se=1",
+        "ansible_ssh_pass=[redacted] ansible_become_pass=[redacted]",
+        "DB_HOST ?= quokka-db",
+        "TOKEN ?= $(shell pass quokka)",
+    ] {
+        assert!(text.contains(kept), "{kept} is missing: {text}");
+    }
+}
+
+/// A repository can hold a file made to be slow to scan. Reading is bounded, so scanning must be too.
+#[test]
+fn a_hostile_file_does_not_hold_up_an_answer() {
+    let answer = |repeats: usize| {
+        let hostile = "a\",r#\"\n\"".repeat(repeats);
+        let directory = project(&[("quokka.txt", hostile.as_str())]);
+        let started = std::time::Instant::now();
+        let context = gather(directory.path(), "quokka.txt", Budget::ASK).unwrap();
+        let elapsed = started.elapsed();
+        assert!(context.text().contains("<<<FILE quokka.txt"));
+        elapsed
+    };
+    let elapsed = answer(20_000);
+    // On a slow or busy machine, only how the time grows tells: 16 times for a quadratic scan of
+    // four times the text, about 4 times for a linear one.
+    assert!(
+        elapsed.as_secs() < 3 || elapsed < answer(5_000) * 8,
+        "{elapsed:?}"
+    );
+}

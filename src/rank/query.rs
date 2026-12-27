@@ -3,15 +3,11 @@
 //! Prompt term extraction, boilerplate deprioritization for long/code prompts, and L1-resident
 //! prefix bitmasks for fast matching during file scanning.
 
-use std::{
-    borrow::Cow,
-    collections::HashSet,
-    hash::{Hash, Hasher},
-    ops::RangeInclusive,
-};
+use std::{borrow::Cow, collections::HashSet, hash::Hasher, ops::RangeInclusive};
 
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 
+use super::is_name_char;
 use super::stem::{
     LINK, bloom_set, each_hyphenated, each_raw_bytes, may_have_link, normalized, normalized_stem,
     prefix3_hash, stem_eq, term_fingerprint, terms_of, tokens,
@@ -33,6 +29,38 @@ const STOP_WORDS: &[&str] = &[
     "yet", "again", "same", "whether", "while", "without", "because", "since", "after", "before",
     "between", "through", "per", "via", "etc", "thing", "way", "work", "one", "isn", "doesn",
     "fine", "okay", "sure", "yes",
+];
+
+/// Words of small talk. Each may also name something in a project, so they count as terms as soon as
+/// the question has any other: "yes please go ahead" asks for no file, "look ahead in the lexer" does.
+const SMALL_TALK: &[&str] = &[
+    "ahead",
+    "awesome",
+    "continue",
+    "cool",
+    "discuss",
+    "discussed",
+    "far",
+    "great",
+    "hello",
+    "hey",
+    "idea",
+    "nice",
+    "next",
+    "perfect",
+    "proceed",
+    "recap",
+    "right",
+    "said",
+    "sound",
+    "step",
+    "summarise",
+    "summarize",
+    "summary",
+    "talked",
+    "understood",
+    "welcome",
+    "wonderful",
 ];
 
 /// Language syntax, standard-library types, and stack-trace filler words that are deprioritized
@@ -179,6 +207,8 @@ pub(crate) struct Query {
     /// The question in lower case, with its links taken out.
     pub lower: String,
     pub terms: Vec<String>,
+    /// How many of `terms` are words of the question; the rest are [`joined_pairs`] of them.
+    asked: usize,
     /// Terms used as a receiver in a qualified identifier such as inventory.reserve.
     receivers: u32,
     /// The term a commit-style question names first, such as `zha` in "zha: trigger not firing".
@@ -188,6 +218,12 @@ pub(crate) struct Query {
     /// The question's words, split at anything that is not a letter or digit, for matching whole
     /// folder names.
     words: FxHashSet<String>,
+    /// Where each word of the question is, by the word's hash, so that finding the words of a file
+    /// name in order does not walk a long question again for every file.
+    positions: FxHashMap<u64, Vec<u32>>,
+    /// The hashes of the longest runs of name characters in the question. A file that it names has
+    /// all of its own runs among them, which rules out nearly every file without a text search.
+    name_runs: FxHashSet<u64>,
     /// Hashes of every run of up to [`MAX_NAME_PARTS`] words of the question, for matching whole
     /// file names such as `device_trigger.py` in "device trigger" in constant time per file.
     phrases: FxHashSet<u64>,
@@ -231,6 +267,9 @@ const TEST_WORDS: &[&str] = &[
     "jest",
     "vitest",
 ];
+
+/// Files that stand for the folder they are in.
+const PACKAGE_STEMS: &[&str] = &["__init__", "index", "mod"];
 
 /// File names too common to say which file a question means.
 const GENERIC_STEMS: &[&str] = &[
@@ -380,9 +419,82 @@ fn name_parts(stem: &str) -> impl Iterator<Item = &str> {
 fn phrase_hash<S: AsRef<str>>(words: &[S]) -> u64 {
     let mut hasher = FxHasher::default();
     for word in words {
-        let word = word.as_ref();
-        word.strip_suffix('s').unwrap_or(word).hash(&mut hasher);
+        let word = word.as_ref().as_bytes();
+        // The same stem as the question's terms, so `config_entries.py` is "config entry" too.
+        let (length, add_y) = normalized_stem(word);
+        for byte in word[..length].iter().chain(add_y.then_some(&b'y')) {
+            hasher.write_u8(*byte);
+        }
+        hasher.write_u8(0);
     }
+    hasher.finish()
+}
+
+/// `text` without the sentences that only say how to reply, as "Answer in two sentences with the
+/// file path.": their words are about the answer and would match unrelated code. A sentence with
+/// a name of the project in it is kept, and so is a question that is nothing else.
+fn without_reply_form(text: &str) -> Cow<'_, str> {
+    const VERBS: &[&str] = &["answer", "reply", "respond"];
+    const FORMS: &[&str] = &[
+        "as",
+        "briefly",
+        "concisely",
+        "in",
+        "only",
+        "shortly",
+        "using",
+        "with",
+    ];
+    let is_reply_form = |sentence: &str| {
+        let mut words = sentence
+            .split_whitespace()
+            .map(|word| word.trim_matches(|c: char| c.is_ascii_punctuation()));
+        let mut next_is = |known: &[&str]| {
+            words
+                .next()
+                .is_some_and(|word| known.iter().any(|entry| word.eq_ignore_ascii_case(entry)))
+        };
+        next_is(VERBS) && next_is(FORMS) && !sentence.contains(['_', '/', '`', ':', '('])
+    };
+    let sentences = || text.split_inclusive(['.', '?', '!', '\n']);
+    if !sentences().any(is_reply_form)
+        || sentences().all(|s| s.trim().is_empty() || is_reply_form(s))
+    {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(sentences().filter(|s| !is_reply_form(s)).collect())
+}
+
+/// Two words in a row as the one name code gives them: "state machine" is `StateMachine` or
+/// `state_machine`. Each word alone may be in thousands of files while the name is in a few.
+/// Only plain words with nothing but a space between them are joined.
+fn joined_pairs(text: &str, extensions: &HashSet<String>) -> Vec<String> {
+    let mut joined = Vec::new();
+    let mut previous: Option<String> = None;
+    for word in text.split(' ') {
+        // Punctuation after a word ends the phrase, but the word itself still closes a pair.
+        let plain = word.trim_end_matches(|c: char| c.is_ascii_punctuation());
+        let stem = (plain.len() >= 3 && plain.bytes().all(|b| b.is_ascii_alphabetic()))
+            .then(|| normalized(plain))
+            .filter(|stem| !STOP_WORDS.contains(&stem.as_str()) && !extensions.contains(stem));
+        if let (Some(first), Some(second)) = (&previous, &stem) {
+            joined.push(format!("{first}{second}"));
+            joined.push(format!("{first}_{second}"));
+        }
+        previous = stem.filter(|_| plain.len() == word.len());
+    }
+    joined
+}
+
+/// The longest runs of characters in `text` that can continue a file name.
+fn name_runs(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|character| !is_name_char(character))
+        .filter(|run| !run.is_empty())
+}
+
+fn name_run_hash(run: &str) -> u64 {
+    let mut hasher = FxHasher::default();
+    hasher.write(run.as_bytes());
     hasher.finish()
 }
 
@@ -394,7 +506,14 @@ impl Query {
         } else {
             std::borrow::Cow::Borrowed(bounded.as_ref())
         };
-        let lower = no_links.to_lowercase();
+        // Paths are kept with `/`, but a question may have them as Windows writes them, or with
+        // the separator escaped, as in JSON.
+        let lower = no_links
+            .to_lowercase()
+            .replace("\\\\", "/")
+            .replace('\\', "/");
+
+        let asked_text = without_reply_form(&no_links);
 
         let receivers: HashSet<_> = lower
             .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.')
@@ -441,7 +560,7 @@ impl Query {
         };
 
         // "read-only" in a question is most likely `read_only` in the code.
-        each_hyphenated(&lower, |phrase| {
+        each_hyphenated(&asked_text.to_lowercase(), |phrase| {
             let joined = normalized(&phrase.replace('-', "_"));
             if joined.len() >= 3 {
                 record(joined, true);
@@ -450,7 +569,7 @@ impl Query {
         // Scan `no_links` (preserving original case) so camelCase identifiers pasted into a
         // prompt (for example `DirCursor` or `stripControls`) split into their constituent terms
         // in addition to the full normalized identifier.
-        for token in tokens(&no_links) {
+        for token in tokens(&asked_text) {
             let whole_is_compound = token.contains('_')
                 || (token.bytes().any(|b| b.is_ascii_lowercase())
                     && token.bytes().any(|b| b.is_ascii_uppercase()));
@@ -467,7 +586,14 @@ impl Query {
             });
         }
 
-        let terms: Vec<String> = if candidates.len() <= MAX_TERMS {
+        let small_talk = candidates
+            .iter()
+            .all(|c| SMALL_TALK.contains(&c.term.as_str()));
+        if small_talk {
+            candidates.clear();
+        }
+
+        let mut terms: Vec<String> = if candidates.len() <= MAX_TERMS {
             candidates.into_iter().map(|c| c.term).collect()
         } else {
             let tail_cutoff = seen_pos.saturating_sub(seen_pos / 5).max(1);
@@ -501,6 +627,15 @@ impl Query {
                 .map(|c| c.term)
                 .collect()
         };
+        let asked = terms.len();
+        for joined in joined_pairs(&asked_text, extensions) {
+            if small_talk || terms.len() == MAX_TERMS {
+                break;
+            }
+            if !terms.contains(&joined) {
+                terms.push(joined);
+            }
+        }
         let mut first_mask = [0u32; 256];
         let mut second_mask = [0u32; 256];
         let mut third_mask = [0u32; 256];
@@ -545,15 +680,23 @@ impl Query {
         let phrases = (1..=MAX_NAME_PARTS)
             .flat_map(|length| in_order.windows(length).map(phrase_hash))
             .collect();
+        let mut positions: FxHashMap<u64, Vec<u32>> = FxHashMap::default();
+        for (at, word) in (0u32..).zip(&in_order) {
+            positions.entry(phrase_hash(&[word])).or_default().push(at);
+        }
+        let name_runs = name_runs(&lower).map(name_run_hash).collect();
         let words = in_order.into_iter().map(str::to_owned).collect();
         Self {
             receivers,
             subject,
             words,
             phrases,
+            positions,
+            name_runs,
             about_tests,
             lower,
             terms,
+            asked,
             first_mask,
             second_mask,
             third_mask,
@@ -573,6 +716,48 @@ impl Query {
             super::PATH_MATCH
         };
         base * rarity
+    }
+
+    /// What a definition that matches `term` adds. Two joined words are a guess at a name, so only
+    /// a definition with exactly that name counts, not a longer one that starts with it.
+    pub(crate) fn definition_weight(&self, term: usize, exact: bool, rarity: f64) -> f64 {
+        let base = match (exact, term < self.asked) {
+            (true, true) => super::EXACT_DEFINITION,
+            (false, true) => super::DEFINITION_MATCH,
+            // Two words of the question in one name say as much as two names, but a question
+            // about tests is not after the code that defines it.
+            (true, false) if !self.about_tests => 2.0 * super::EXACT_DEFINITION,
+            (_, false) => 0.0,
+        };
+        base * rarity
+    }
+
+    /// Leaves joined words out of the evidence from text and paths: files that only use a name
+    /// must not push down the file that defines it, and paths have `name_words_named`.
+    pub(crate) fn drop_joined(&self, weights: &mut [f64; MAX_TERMS]) {
+        weights[self.asked..].fill(0.0);
+    }
+
+    /// Whether, and how, the question names the file at the lowercased `path`.
+    pub(crate) fn named_by(&self, path: &str) -> Option<super::NamedBy> {
+        let file_name = path.rsplit('/').next().unwrap_or_default();
+        name_runs(file_name)
+            .all(|run| self.name_runs.contains(&name_run_hash(run)))
+            .then(|| super::named_by(&self.lower, path))
+            .flatten()
+    }
+
+    /// Whether the question has all of `words`, in their order, with others between them.
+    fn has_in_order(&self, words: &[Cow<'_, str>]) -> bool {
+        let mut from = 0;
+        words.iter().all(|word| {
+            let next = self.positions.get(&phrase_hash(&[word])).and_then(|at| {
+                at.get(at.partition_point(|&position| position < from))
+                    .copied()
+            });
+            from = next.map_or(from, |position| position + 1);
+            next.is_some()
+        })
     }
 
     /// What a file's place in the project adds to or takes from `score`, its evidence so far:
@@ -622,10 +807,15 @@ impl Query {
     }
 
     /// How many words the file name has, without those that mark a test, when the question has
-    /// them all in a row, else 0.
+    /// them all in a row, one less when it has them apart, else 0. A package's main file, as
+    /// `light/__init__.py`, goes by the name of its folder: that is what people call it.
     fn name_words_named(&self, path: &str) -> usize {
-        let file_name = path.rsplit('/').next().unwrap_or_default();
-        let stem = file_name.split('.').next().unwrap_or_default();
+        let mut segments = path.rsplit('/');
+        let file_name = segments.next().unwrap_or_default();
+        let mut stem = file_name.split('.').next().unwrap_or_default();
+        if PACKAGE_STEMS.contains(&stem) {
+            stem = segments.next().unwrap_or_default();
+        }
         let is_marker = |part: &str| {
             ["test", "tests", "spec", "specs"]
                 .iter()
@@ -661,12 +851,17 @@ impl Query {
         let lower: [Cow<'_, str>; MAX_NAME_PARTS] =
             std::array::from_fn(|index| lowercase(parts.get(index).copied().unwrap_or_default()));
         let lower = &lower[..parts.len()];
-        if self.phrases.contains(&phrase_hash(lower))
-            && !lower
-                .iter()
-                .any(|part| GENERIC_STEMS.contains(&part.as_ref()))
+        if lower
+            .iter()
+            .any(|part| GENERIC_STEMS.contains(&part.as_ref()))
         {
+            0
+        } else if self.phrases.contains(&phrase_hash(lower)) {
             parts.len()
+        } else if parts.len() > 1 && self.has_in_order(lower) {
+            // All there in that order but apart, as `entity_registry.py` in "entity ids in the
+            // registry". This says a little less than the whole name.
+            parts.len() - 1
         } else {
             0
         }
@@ -680,7 +875,7 @@ impl Query {
         if self.receivers == 0 && !subject_in_project {
             return super::CONTENT_WEIGHT;
         }
-        super::CONTENT_WEIGHT / (self.terms.len() as f64 / 4.0).max(1.0).sqrt()
+        super::CONTENT_WEIGHT / (self.asked as f64 / 4.0).max(1.0).sqrt()
     }
 
     #[inline(always)]

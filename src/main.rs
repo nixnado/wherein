@@ -124,37 +124,36 @@ fn parse(mut given: impl Iterator<Item = String>) -> Result<Option<Arguments>, S
                 saw_list = true;
                 arguments.output = Output::List(count);
             }
-            option if option.starts_with("--list=") => {
-                let raw = &option["--list=".len()..];
-                let count = raw
-                    .parse::<usize>()
-                    .map_err(|_| format!("invalid --list count {raw:?}"))?;
-                if count == 0 {
-                    return Err("--list count must be at least 1".to_owned());
-                }
-                saw_list = true;
-                arguments.output = Output::List(count);
-            }
             "-n" | "--limit" => {
                 let raw = given.next().ok_or("--limit needs a number")?;
-                let count = raw
-                    .parse::<usize>()
-                    .map_err(|_| format!("invalid --limit count {raw:?}"))?;
-                if count == 0 {
-                    return Err("--limit count must be at least 1".to_owned());
-                }
                 saw_list = true;
-                arguments.output = Output::List(count);
+                arguments.output = Output::List(parse_count("--limit", &raw)?);
             }
             "--" => words.extend(given.by_ref()),
-            option if option.starts_with('-') && option.len() > 1 => {
-                return Err(format!("unknown option {option:?}"));
-            }
+            option if option.starts_with('-') && option.len() > 1 => match option.split_once('=') {
+                Some(("--root", folder)) if !folder.is_empty() => {
+                    arguments.root = PathBuf::from(folder);
+                }
+                Some(("--config", file)) if !file.is_empty() => {
+                    arguments.config = Some(PathBuf::from(file));
+                }
+                Some((name @ ("--root" | "--config"), _)) => {
+                    return Err(format!("{name} needs a value"));
+                }
+                Some((name @ ("--list" | "--limit"), raw)) => {
+                    saw_list = true;
+                    arguments.output = Output::List(parse_count(name, raw)?);
+                }
+                _ => return Err(format!("unknown option {option:?}")),
+            },
             word => words.push(word.to_owned()),
         }
     }
     if saw_agent && saw_list {
         return Err("--agent cannot be combined with --list or --limit".to_owned());
+    }
+    if words.iter().all(|word| word.trim().is_empty()) && !words.is_empty() {
+        return Err("no question given".to_owned());
     }
     let read_stdin =
         words.len() == 1 && words[0] == "-" || (words.is_empty() && !io::stdin().is_terminal());
@@ -176,6 +175,15 @@ fn parse(mut given: impl Iterator<Item = String>) -> Result<Option<Arguments>, S
     }
     arguments.question = words.join(" ");
     Ok(Some(arguments))
+}
+
+/// The number of files given to `option`.
+fn parse_count(option: &str, raw: &str) -> Result<usize, String> {
+    match raw.parse() {
+        Ok(0) => Err(format!("{option} count must be at least 1")),
+        Ok(count) => Ok(count),
+        Err(_) => Err(format!("invalid {option} count {raw:?}")),
+    }
 }
 
 fn size(bytes: u64) -> String {

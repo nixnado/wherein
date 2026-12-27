@@ -419,3 +419,92 @@ fn linux_cached_file_rejects_fifo_and_recovers_after_recreation() {
         wherein::gather(root, Files::Git, question, Budget::ASK).unwrap()
     );
 }
+
+/// Questions and edits nobody chose: the cached path must agree with the cold one on all of them.
+#[test]
+fn workspace_matches_cold_on_random_questions_between_random_edits() {
+    const NAMES: [&str; 8] = [
+        "refund",
+        "ledger",
+        "retry",
+        "setup",
+        "purge",
+        "config",
+        "Dockerfile",
+        "state",
+    ];
+    const FOLDERS: [&str; 5] = ["src", "src/billing", "tests", "docs", "script"];
+    const ENDINGS: [&str; 5] = [".rs", ".py", ".md", "_test.go", ""];
+    const WORDS: [&str; 22] = [
+        "refund",
+        "ledger.rs",
+        "retry",
+        "why",
+        "does",
+        "setup",
+        "script/setup",
+        "`setup`",
+        "purge",
+        "state",
+        "machine",
+        "StateMachine",
+        "retry_ledger()",
+        "tests",
+        "fails?",
+        "fix:",
+        "config",
+        "src/billing/refund.rs",
+        "Dockerfile",
+        "docs",
+        "read-only",
+        "é",
+    ];
+    let mut seed = 0x0dd5_eed5u64;
+    let mut next = move |bound: usize| {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        usize::try_from(seed >> 33).unwrap() % bound
+    };
+    let mut file = move || {
+        let path = format!(
+            "{}/{}{}",
+            FOLDERS[next(FOLDERS.len())],
+            NAMES[next(NAMES.len())],
+            ENDINGS[next(ENDINGS.len())]
+        );
+        let (a, b, c) = (next(8), next(8), next(8));
+        let text = format!(
+            "pub fn {}_{}() {{ {}_{}() }}\nclass StateMachine{c}:\n# {} {}\n",
+            NAMES[a], NAMES[b], NAMES[b], NAMES[c], NAMES[c], NAMES[a],
+        );
+        let question: Vec<&str> = (0..=next(7)).map(|_| WORDS[next(WORDS.len())]).collect();
+        (path, text, question.join(" "), next(3))
+    };
+    let directory = project(&[("src/state_machine.rs", "pub struct StateMachine;\n")]);
+    let root = directory.path();
+    for folder in FOLDERS {
+        fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    let mut workspace = wherein::Workspace::open(root).unwrap();
+    for turn in 0..60 {
+        let (path, text, question, action) = file();
+        // The first turns only add files, later ones also remove them.
+        if turn > 20 && action == 0 {
+            let _ = fs::remove_file(root.join(&path));
+        } else {
+            fs::write(root.join(&path), text).unwrap();
+        }
+        assert_eq!(
+            workspace.rank(Files::Git, &question).unwrap(),
+            wherein::rank(root, Files::Git, &question).unwrap(),
+            "turn {turn}: rank differs for {question:?} after {path}"
+        );
+        let budget = [Budget::ASK, Budget::AGENT][turn % 2];
+        assert_eq!(
+            workspace.gather(Files::Git, &question, budget).unwrap(),
+            wherein::gather(root, Files::Git, &question, budget).unwrap(),
+            "turn {turn}: context differs for {question:?} after {path}"
+        );
+    }
+}

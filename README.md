@@ -26,7 +26,7 @@ In this repository, the results include `src/redact/mod.rs (defines secrets)` an
 | Give an agent a starting point | `wherein --agent "How does secret redaction work?"` | A compact project map and suggested files |
 | Prepare a prompt for a model | `wherein "How does secret redaction work?"` | A map and up to three files, with omitted line ranges marked |
 
-The default budget allows 4 KiB for the map and 10 KiB of file content, up to 6 KiB per file.
+The default budget allows 4 KiB for the map and 10 KiB of file content, up to 6 KiB per file. A file that matches the question clearly less well than the best one gets less than that, so weak matches do not cost tokens.
 For repeated queries, use `wherein serve --stdio` or Rust’s `Workspace` to reuse an in-memory index.
 
 For requests such as `inventory.reserve`, ranking gives extra weight to paths matching the namespace and reduces the influence of surrounding prose in long requests. Links and known file extensions are excluded from this signal. The same rules apply to one-off and cached queries.

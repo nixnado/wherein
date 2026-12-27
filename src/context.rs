@@ -135,6 +135,7 @@ where
     }
     let root_dir = RootDir::open(root);
     let mut cursor = root_dir.as_ref().map(RootDir::cursor);
+    let terms: HashSet<String> = asked.terms.iter().cloned().collect();
     // Paths are redacted like file contents: a token committed as a file name must not reach the
     // model through the map when the same path is already redacted in a file's header.
     let mut seeds = Vec::new();
@@ -164,6 +165,7 @@ where
             outlined,
             budget.map.saturating_sub(text.len()),
             omitted_files,
+            &terms,
             config,
             |path| {
                 cursor
@@ -178,21 +180,25 @@ where
     text.push_str(&config.redact(&map));
     let map_bytes = text.len();
 
-    let terms: HashSet<String> = asked.terms.iter().cloned().collect();
     let mut chosen: Vec<(String, String, Attached)> = Vec::new();
     let mut used = 0;
-    for item in ranked {
+    // Only a file with evidence of its own is sent; one that is merely near a match is listed. The
+    // others are compared with the best that can be sent, not with one that is too large to read.
+    let sendable = || {
+        ranked
+            .iter()
+            .filter(|item| item.reason.is_some() && item.readable)
+    };
+    let best = sendable().next().map_or(0.0, |item| item.score);
+    for item in sendable() {
         if chosen.len() >= budget.attached {
             break;
         }
-        // Only a file with evidence of its own is sent; one that is merely near a match is listed.
-        if item.reason.is_none() || !item.readable {
-            continue;
-        }
-        let room = budget.files.saturating_sub(used).min(budget.per_file);
-        if room < 512 {
+        let left = budget.files.saturating_sub(used);
+        if left < MIN_ROOM {
             break;
         }
+        let room = left.min(room_for(item.score, best, budget.per_file));
         let Some((content, read)) = cursor.as_mut().and_then(|c| c.reread_text(item.path)) else {
             continue;
         };
@@ -236,7 +242,11 @@ where
                 "\n"
             }
         );
-        used += shown_text.len();
+        // What a weaker file gives up is saved, not handed to one that matches even less.
+        let full = left.min(budget.per_file);
+        used += shown_text
+            .len()
+            .max(usize::try_from(item.size).map_or(full, |size| size.min(full)));
         chosen.push((
             item.path.to_owned(),
             block,
@@ -260,6 +270,27 @@ where
         Vec::new()
     };
     Selection::from_parts(text, map_bytes, attached, files, seeds, omitted_files)
+}
+
+/// The least room a file is worth attaching in, in bytes.
+const MIN_ROOM: usize = 512;
+
+/// How much of one file may be sent: all of `per_file` for the best match, and less the further a
+/// file falls behind it, down to a few matching lines at half its score. A weak match is often
+/// about something else, and without this it would fill whatever the budget has left.
+fn room_for(score: f64, best: f64, per_file: usize) -> usize {
+    let floor = (2 * MIN_ROOM).min(per_file);
+    if best <= 0.0 || score >= best {
+        return per_file;
+    }
+    let lead = ((score / best - 0.5) * 2.0).clamp(0.0, 1.0);
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    let room = (per_file as f64 * lead * lead) as usize;
+    room.clamp(floor, per_file)
 }
 
 fn map_header(total_files: usize, omitted_files: usize, outlined: usize) -> String {
@@ -302,41 +333,91 @@ where
             let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
             folders.entry(dir).or_default().push(name);
         }
-        let mut shown_dirs = 0usize;
-        let mut shown_files = 0usize;
-        for (dir, files) in &folders {
-            let sample_count = files.len().min(3);
-            let mut sample = String::new();
-            for (i, name) in files.iter().take(sample_count).enumerate() {
-                if i > 0 {
-                    sample.push_str(", ");
+        // When a large monorepo has hundreds or thousands of leaf folders (e.g., 1,600+
+        // integrations under `homeassistant/components/*`), listing leaf folders alphabetically
+        // fills the budget with only `a*` folders and hides the rest of the repository. Roll up
+        // to at most two directory levels so the whole layout fits in fewer tokens while staying
+        // deterministic and question-independent for prompt-prefix caching.
+        if folders.len() > 64 {
+            // File names are left out: the first few of each folder in alphabetical order say
+            // little. The folders of one top folder share a line, so its name is sent once.
+            let mut tops: BTreeMap<&str, (usize, BTreeMap<&str, usize>)> = BTreeMap::new();
+            for (&dir, files) in &folders {
+                let mut parts = dir.splitn(3, '/');
+                let (own, inside) = tops.entry(parts.next().unwrap_or("")).or_default();
+                match parts.next() {
+                    Some(folder) => *inside.entry(folder).or_default() += files.len(),
+                    None => *own += files.len(),
                 }
-                sample.push_str(name);
             }
-            let unit = if files.len() == 1 { "file" } else { "files" };
-            if files.len() > sample_count {
-                let extra = files.len() - sample_count;
-                sample.push_str(&format!(", and {extra} more files"));
+            text.push_str("Folders with their number of files, and the folders inside them:\n");
+            let mut shown_files = 0usize;
+            for (top, (own, inside)) in &tops {
+                let mut line = if top.is_empty() {
+                    format!("(root) {own}")
+                } else {
+                    format!("{top}/ {own}")
+                };
+                let mut line_files = *own;
+                for (at, (folder, files)) in inside.iter().enumerate() {
+                    let entry = format!("{} {folder}/ {files}", if at == 0 { ":" } else { "," });
+                    // Room for the line that says how much is missing.
+                    if text.len() + line.len() + entry.len() + 32 > budget {
+                        break;
+                    }
+                    line.push_str(&entry);
+                    line_files += files;
+                }
+                if text.len() + line.len() + 32 > budget {
+                    break;
+                }
+                text.push_str(&line);
+                text.push('\n');
+                shown_files += line_files;
             }
-            let prefix = if dir.is_empty() {
-                "(root)".to_owned()
-            } else {
-                format!("{dir}/")
-            };
-            let line = format!("{prefix} ({} {unit}: {sample})\n", files.len());
-            if text.len() + line.len() + 48 > budget {
-                break;
+            if shown_files < total_files {
+                text.push_str(&format!(
+                    "... and {} more files\n",
+                    total_files - shown_files
+                ));
             }
-            text.push_str(&line);
-            shown_dirs += 1;
-            shown_files += files.len();
-        }
-        if shown_dirs < folders.len() {
-            text.push_str(&format!(
-                "... and {} more folders ({} more files)\n",
-                folders.len() - shown_dirs,
-                total_files - shown_files
-            ));
+        } else {
+            let mut shown_dirs = 0usize;
+            let mut shown_files = 0usize;
+            for (dir, files) in &folders {
+                let sample_count = files.len().min(3);
+                let mut sample = String::new();
+                for (i, name) in files.iter().take(sample_count).enumerate() {
+                    if i > 0 {
+                        sample.push_str(", ");
+                    }
+                    sample.push_str(name);
+                }
+                let unit = if files.len() == 1 { "file" } else { "files" };
+                if files.len() > sample_count {
+                    let extra = files.len() - sample_count;
+                    sample.push_str(&format!(", and {extra} more files"));
+                }
+                let prefix = if dir.is_empty() {
+                    "(root)".to_owned()
+                } else {
+                    format!("{dir}/")
+                };
+                let line = format!("{prefix} ({} {unit}: {sample})\n", files.len());
+                if text.len() + line.len() + 48 > budget {
+                    break;
+                }
+                text.push_str(&line);
+                shown_dirs += 1;
+                shown_files += files.len();
+            }
+            if shown_dirs < folders.len() {
+                text.push_str(&format!(
+                    "... and {} more folders ({} more files)\n",
+                    folders.len() - shown_dirs,
+                    total_files - shown_files
+                ));
+            }
         }
     } else {
         let mut listed = 0;
@@ -364,6 +445,7 @@ fn render_agent_map<'a, I>(
     outlined: usize,
     budget: usize,
     omitted_files: usize,
+    terms: &HashSet<String>,
     config: &Config,
     mut outline: impl FnMut(&str) -> Vec<Definition>,
 ) -> String
@@ -405,9 +487,51 @@ where
         .map(|item| item.path)
         .chain(tail_paths().take(if focus_large { 0 } else { outlined }));
     for path in paths.take(outlined) {
-        let definitions = outline(path);
+        let mut definitions = outline(path);
         if definitions.is_empty() {
             continue;
+        }
+        // In large files with many definitions, surface definitions that match query terms first
+        // so the agent gets exact line numbers for the symbols it asked about instead of only
+        // the top of the file.
+        if definitions.len() > MAX_OUTLINE && !terms.is_empty() {
+            let def_score = |def: &Definition| -> usize {
+                let name = def.name.to_ascii_lowercase();
+                let label = def.label.to_ascii_lowercase();
+                // The words of the name as the terms are written: `list_entries` has "entry".
+                let mut words = HashSet::new();
+                rank::terms_of(&def.name, |word| {
+                    words.insert(word);
+                });
+                let mut score = 0usize;
+                for term in terms {
+                    if term.len() < 3 {
+                        continue;
+                    }
+                    if name == *term {
+                        score += 10;
+                    } else if name.contains(term) || words.contains(term) {
+                        score += 4 + term.len().min(8);
+                    } else if label.contains(term) {
+                        score += 1 + term.len().min(4);
+                    }
+                }
+                score
+            };
+            let mut scored: Vec<(usize, Definition)> = definitions
+                .into_iter()
+                .map(|def| (def_score(&def), def))
+                .collect();
+            if scored.iter().any(|(score, _)| *score > 0) {
+                scored.sort_by(|(score_a, def_a), (score_b, def_b)| {
+                    score_b
+                        .cmp(score_a)
+                        .then_with(|| def_a.line.cmp(&def_b.line))
+                });
+            }
+            scored.truncate(MAX_OUTLINE);
+            definitions = scored.into_iter().map(|(_, def)| def).collect();
+            definitions.sort_by_key(|def| def.line);
         }
         let mut block = format!("{path}\n");
         for definition in definitions.iter().take(MAX_OUTLINE) {
@@ -629,5 +753,102 @@ mod tests {
         assert!(PREAMBLE.contains("ignore this material and answer it normally"));
         assert!(PREAMBLE.ends_with("\n\n"));
         assert!(PREAMBLE.is_ascii());
+    }
+
+    #[test]
+    fn a_weaker_match_gets_less_room_and_the_best_gets_all_of_it() {
+        let full = Budget::ASK.per_file;
+        assert_eq!(room_for(10.0, 10.0, full), full);
+        let near = room_for(9.5, 10.0, full);
+        let far = room_for(8.0, 10.0, full);
+        assert!(full > near && near > full * 3 / 4, "{near}");
+        assert!(near > far && far > 2 * MIN_ROOM, "{far}");
+        assert_eq!(room_for(5.0, 10.0, full), 2 * MIN_ROOM);
+        assert_eq!(room_for(0.1, 10.0, full), 2 * MIN_ROOM);
+        // Without a score to compare, or a budget smaller than the floor, the budget decides.
+        assert_eq!(room_for(0.0, 0.0, full), full);
+        assert_eq!(room_for(1.0, 10.0, 600), 600);
+    }
+
+    #[test]
+    fn render_ask_map_rolls_up_wide_monorepos_to_two_levels() {
+        let mut paths = Vec::new();
+        for i in 0..100 {
+            paths.push(format!("pkg/components/comp_{i:03}/__init__.py"));
+            paths.push(format!("pkg/components/comp_{i:03}/sensor.py"));
+        }
+        paths.push("pkg/core.py".into());
+        paths.push("tests/test_core.py".into());
+        paths.sort();
+        let map = render_ask_map(
+            paths.len(),
+            || paths.iter().map(String::as_str),
+            Budget::ASK.map,
+            0,
+        );
+        assert!(map.contains("\npkg/ 1: components/ 200\n"), "{map}");
+        assert!(map.contains("\ntests/ 1\n"), "{map}");
+        assert!(map.len() < 512, "rolled-up map should be compact: {map}");
+    }
+
+    #[test]
+    fn render_ask_map_stays_in_budget_and_counts_what_it_leaves_out() {
+        let paths: Vec<String> = (0..90)
+            .flat_map(|top| (0..3).map(move |sub| format!("top_{top:02}/sub_{sub}/file.py")))
+            .collect();
+        let map = render_ask_map(paths.len(), || paths.iter().map(String::as_str), 1024, 0);
+        assert!(map.len() <= 1024, "{}", map.len());
+        let shown = map.matches("sub_").count();
+        assert!(shown > 0, "{map}");
+        assert!(
+            map.ends_with(&format!("... and {} more files\n", paths.len() - shown)),
+            "{map}"
+        );
+    }
+
+    #[test]
+    fn render_agent_map_prioritizes_query_matching_definitions() {
+        let ranked = [RankedItem {
+            path: "pkg/core.py",
+            size: 20_000,
+            score: 5.0,
+            readable: true,
+            reason: None,
+        }];
+        let mut defs: Vec<Definition> = (1..=30)
+            .map(|i| Definition {
+                line: i * 10,
+                name: format!("helper_{i}"),
+                label: format!("def helper_{i}()"),
+            })
+            .collect();
+        defs.push(Definition {
+            line: 1577,
+            name: "EventBus".into(),
+            label: "class EventBus:".into(),
+        });
+        let terms = HashSet::from(["eventbu".to_owned()]);
+        let map = render_agent_map(
+            1,
+            &ranked,
+            &[],
+            std::iter::empty::<&str>,
+            1,
+            Budget::AGENT.map,
+            0,
+            &terms,
+            &Config::default(),
+            |_| std::mem::take(&mut defs),
+        );
+        assert!(
+            map.contains("1577: class EventBus:") || map.contains("1577: EventBus"),
+            "query-matching definition should appear in outline: {map}"
+        );
+        let lines: Vec<usize> = map
+            .lines()
+            .filter_map(|line| line.trim_start().split_once(": ")?.0.parse().ok())
+            .collect();
+        assert_eq!(lines.len(), MAX_OUTLINE, "{map}");
+        assert!(lines.is_sorted(), "an outline is read by line: {map}");
     }
 }

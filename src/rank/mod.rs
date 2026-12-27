@@ -118,19 +118,103 @@ impl Ranking {
     }
 }
 
+/// Whether `character` next to a file name makes it part of a longer name. Letters without case,
+/// as in Chinese, Japanese or Korean, do not: such text is written without spaces around a name.
+#[inline]
+pub(crate) fn is_name_char(character: char) -> bool {
+    if character.is_ascii() {
+        character.is_ascii_alphanumeric() || matches!(character, '_' | '-')
+    } else {
+        character.is_lowercase() || character.is_uppercase()
+    }
+}
+
 /// Whether `name` appears in `text` as a whole word, so `a.rs` is not found inside `data.rs`.
 pub(crate) fn mentions(text: &str, name: &str) -> bool {
-    let word = |character: char| character.is_alphanumeric() || matches!(character, '_' | '-');
     text.match_indices(name).any(|(at, _)| {
-        text[..at]
-            .chars()
-            .next_back()
-            .is_none_or(|before| !word(before))
-            && text[at + name.len()..]
-                .chars()
-                .next()
-                .is_none_or(|after| !word(after))
+        !text[..at].chars().next_back().is_some_and(is_name_char)
+            && !text[at + name.len()..].starts_with(is_name_char)
     })
+}
+
+/// How the lowercased question names a file: `Path` when it holds the whole path, `FileName` when
+/// it holds only the last part.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum NamedBy {
+    FileName,
+    Path,
+}
+
+impl NamedBy {
+    pub(crate) fn weight(self) -> f64 {
+        match self {
+            Self::FileName => NAMED_BY_FILE_NAME,
+            Self::Path => NAMED,
+        }
+    }
+}
+
+/// Files with a name that is one plain word and that people do mean when they write it.
+const WORD_FILES: &[&str] = &[
+    "authors",
+    "brewfile",
+    "changelog",
+    "codeowners",
+    "contributing",
+    "dockerfile",
+    "gemfile",
+    "jenkinsfile",
+    "justfile",
+    "license",
+    "makefile",
+    "procfile",
+    "rakefile",
+    "readme",
+    "vagrantfile",
+];
+
+/// Whether, and how, the lowercased `question` names the file at the lowercased `path`. A name
+/// that is also an everyday word, as `script/setup` in "why does setup fail", counts only when the
+/// question writes it as a file.
+pub(crate) fn named_by(question: &str, path: &str) -> Option<NamedBy> {
+    let file_name = path.rsplit('/').next().unwrap_or_default();
+    let nested = file_name.len() < path.len();
+    if nested && mentions(question, path) {
+        return Some(NamedBy::Path);
+    }
+    let everyday_word =
+        file_name.chars().all(char::is_alphabetic) && !WORD_FILES.contains(&file_name);
+    let found = if everyday_word {
+        written_as_file(question, file_name)
+    } else {
+        mentions(question, file_name)
+    };
+    found.then_some(if nested {
+        NamedBy::FileName
+    } else {
+        NamedBy::Path
+    })
+}
+
+/// Whether `name` is quoted, ends a path, or is followed by "file" or "script" in `question`.
+fn written_as_file(question: &str, name: &str) -> bool {
+    !name.is_empty()
+        && question.match_indices(name).any(|(at, _)| {
+            let before = question[..at].chars().next_back();
+            let after = &question[at + name.len()..];
+            let ends = !after.starts_with(is_name_char);
+            let quoted =
+                matches!(before, Some('`' | '"' | '\'')) && after.starts_with(['`', '"', '\'']);
+            let kind = after.strip_prefix(' ').is_some_and(|next| {
+                ["file", "script"].iter().any(|kind| {
+                    next.strip_prefix(kind)
+                        .is_some_and(|rest| !rest.starts_with(char::is_alphanumeric))
+                })
+            });
+            ends && (quoted
+                || before == Some('/')
+                || (kind && before.is_none_or(char::is_whitespace)))
+        })
 }
 
 pub(crate) fn in_focus(path: &str, focus: &[String]) -> bool {
@@ -194,6 +278,8 @@ pub(crate) fn rank_with_focus(sources: &[Source], question: &Query, focus: &[Str
         path_rarity[term] = rarity(path_count[term]);
         definition_rarity[term] = rarity(def_count[term]);
     }
+    question.drop_joined(&mut idf);
+    question.drop_joined(&mut path_rarity);
 
     let mut direct = vec![0.0; count];
     let mut reason = vec![None; count];
@@ -207,7 +293,6 @@ pub(crate) fn rank_with_focus(sources: &[Source], question: &Query, focus: &[Str
         } else {
             path_lower.push_str(&source.path.to_lowercase());
         }
-        let file_name = path_lower.rsplit('/').next().unwrap_or_default();
         let mut score = 0.0;
         let mut best: Option<(f64, Reason)> = None;
         let mut consider = |weight: f64, why: Reason| {
@@ -215,15 +300,10 @@ pub(crate) fn rank_with_focus(sources: &[Source], question: &Query, focus: &[Str
                 best = Some((weight, why));
             }
         };
-        let mut named = false;
-        if question.lower.contains(path_lower.as_str()) {
-            named = true;
-            score += NAMED;
-            consider(NAMED, Reason::Named);
-        } else if mentions(&question.lower, file_name) {
-            named = true;
-            score += NAMED_BY_FILE_NAME;
-            consider(NAMED_BY_FILE_NAME, Reason::Named);
+        let named = question.named_by(&path_lower);
+        if let Some(by) = named {
+            score += by.weight();
+            consider(by.weight(), Reason::Named);
         }
         let mut pmask = source.hits.path;
         while pmask != 0 {
@@ -238,12 +318,8 @@ pub(crate) fn rank_with_focus(sources: &[Source], question: &Query, focus: &[Str
         let doc_file = is_doc_path(&path_lower);
         for (term_index, name, exact) in &source.hits.definition {
             let term_index = usize::from(*term_index);
-            let base = if *exact {
-                EXACT_DEFINITION
-            } else {
-                DEFINITION_MATCH
-            };
-            let weight = base * definition_rarity[term_index];
+            let weight =
+                question.definition_weight(term_index, *exact, definition_rarity[term_index]);
             score += weight;
             if weight >= FIELD_EVIDENCE {
                 if doc_file {
@@ -284,7 +360,7 @@ pub(crate) fn rank_with_focus(sources: &[Source], question: &Query, focus: &[Str
                 );
             }
         }
-        score = question.path_prior(&source.path, named, score);
+        score = question.path_prior(&source.path, named.is_some(), score);
         if !focus.is_empty() && in_focus(&source.path, focus) {
             score += FOCUS_BOOST;
         }
@@ -559,7 +635,8 @@ Why does DirCursor fail when round_refund_cents runs under retry_backoff?
             "tax Tax TAX tax_cents round_refund_cents round_refund_cents retryBackoff retryBackoff";
         let mut scratch = Scratch::default();
         let scanned = scan(text.as_bytes(), &query, &mut scratch);
-        assert_eq!(scanned.frequencies.as_slice(), [4, 2, 2]);
+        // The question's own words come first, then the names two of them could form.
+        assert_eq!(scanned.frequencies.as_slice()[..3], [4, 2, 2]);
         assert_eq!(scanned.length, 8);
     }
 
@@ -592,6 +669,149 @@ Why does DirCursor fail when round_refund_cents runs under retry_backoff?
             assert_eq!(from_cache.length, direct.length, "{prompt}");
             assert_eq!(from_cache.identifiers, direct.identifiers, "{prompt}");
         }
+    }
+
+    #[test]
+    fn a_file_named_like_an_everyday_word_counts_only_when_written_as_a_file() {
+        for question in [
+            "how is an entry retried when setup fails?",
+            "initialize the setup",
+            "does set-up or setup_entry fail",
+            "the 'setup",
+        ] {
+            assert_eq!(named_by(question, "script/setup"), None, "{question}");
+        }
+        assert_eq!(named_by("initialize the bridge", "init"), None);
+        for question in [
+            "why does script/setup fail",
+            "in ./script/setup, why",
+            "script/setup",
+        ] {
+            assert_eq!(
+                named_by(question, "script/setup"),
+                Some(NamedBy::Path),
+                "{question}"
+            );
+        }
+        for question in [
+            "what does `setup` do",
+            "run the setup script first",
+            "tools/setup is slow",
+        ] {
+            assert_eq!(
+                named_by(question, "script/setup"),
+                Some(NamedBy::FileName),
+                "{question}"
+            );
+        }
+        assert_eq!(
+            named_by("is the dockerfile cached", "docker/dockerfile"),
+            Some(NamedBy::FileName)
+        );
+        assert_eq!(named_by("see the license", "license"), Some(NamedBy::Path));
+        assert_eq!(
+            named_by("why does purge.py lock", "recorder/purge.py"),
+            Some(NamedBy::FileName)
+        );
+    }
+
+    /// Every file is checked against the question, so a long question must not be walked again for
+    /// each one: that took 200 ms of every query on a project of 30,000 files.
+    #[test]
+    fn a_long_question_costs_no_more_per_file_than_a_short_one() {
+        // Compared with each other and not with a clock, which a busy machine would fail.
+        let cost = |words: usize| {
+            let question = Query::new(&"abc def ghi jkl ".repeat(words), &HashSet::new());
+            (0..5)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    for file in 0..5_000 {
+                        let path = format!("src/part{file}/jkl_mno.rs");
+                        assert_eq!(question.path_prior(&path, false, 1.0), 1.0);
+                        assert_eq!(question.named_by(&path), None);
+                    }
+                    started.elapsed()
+                })
+                .min()
+                .expect("a run")
+        };
+        let (short, long) = (cost(1), cost(1_000));
+        assert!(long < short * 10, "{short:?} became {long:?}");
+    }
+
+    #[test]
+    fn small_talk_has_no_terms_until_the_question_names_something_else() {
+        let terms = |text: &str| Query::new(text, &Default::default()).terms;
+        for text in [
+            "hi",
+            "thanks, that's great!",
+            "Yes please go ahead.",
+            "Can you summarise what we discussed so far?",
+            "ok, sounds perfect, continue with the next step",
+        ] {
+            assert_eq!(terms(text), Vec::<String>::new(), "{text}");
+        }
+        for (text, kept) in [
+            ("look ahead in the lexer", "ahead"),
+            ("where is the next token read", "next"),
+            ("summarize the recorder", "summarize"),
+        ] {
+            let terms = terms(text);
+            assert!(terms.iter().any(|term| term == kept), "{text}: {terms:?}");
+        }
+    }
+
+    #[test]
+    fn a_sentence_about_the_reply_adds_no_terms() {
+        let terms = |text: &str| Query::new(text, &HashSet::new()).terms;
+        let plain = terms("Which code debounces calls?");
+        for form in [
+            "Answer in two sentences with the file path.",
+            "Reply with its path only",
+            "respond briefly.",
+        ] {
+            assert_eq!(
+                terms(&format!("Which code debounces calls? {form}")),
+                plain,
+                "{form}"
+            );
+        }
+        // Alone, about the project, or naming a part of it, it is the question.
+        assert!(!terms("Answer in two sentences.").is_empty());
+        for kept in [
+            "Reply handler drops messages.",
+            "Answer with the code of retry_later.",
+        ] {
+            assert!(terms(&format!("Which code? {kept}")).len() > 1, "{kept}");
+        }
+        let named = Query::new("Which code? Answer in purge.py only.", &HashSet::new());
+        assert!(named.named_by("recorder/purge.py").is_some());
+    }
+
+    #[test]
+    fn only_plain_words_next_to_each_other_are_joined() {
+        let terms = |text: &str| Query::new(text, &HashSet::new()).terms;
+        assert_eq!(
+            terms("the state machines?"),
+            ["state", "machine", "statemachine", "state_machine"]
+        );
+        for apart in [
+            "state. machine",
+            "state of machine",
+            "state/x machine",
+            "state",
+        ] {
+            assert!(
+                !terms(apart)
+                    .iter()
+                    .any(|term| term.contains("statemachine")),
+                "{apart}"
+            );
+        }
+        let long = (0..60)
+            .map(|n| format!("word{} other", (b'a' + n % 26) as char))
+            .collect::<Vec<_>>();
+        assert!(terms(&long.join(" ")).len() <= MAX_TERMS);
     }
 
     #[test]
@@ -672,6 +892,15 @@ Why does DirCursor fail when round_refund_cents runs under retry_backoff?
                 "{path}"
             );
         }
+        let query = Query::new("how is a config entry retried", &HashSet::new());
+        for path in ["a/config_entries.py", "a/config_entry.py"] {
+            assert_eq!(
+                query.path_prior(path, false, 1.0),
+                1.0 + 2.0 * PATH_MATCH,
+                "{path}"
+            );
+        }
+        let query = Query::new("why does the device trigger not fire", &HashSet::new());
         for path in [
             "a/trigger_device.py",
             "a/device_trigger_store.py",

@@ -753,3 +753,244 @@ fn a_named_test_file_under_a_named_namespace_ranks_the_same_cold_warm_and_edited
         }
     }
 }
+
+#[test]
+fn a_package_main_file_goes_by_the_name_of_its_folder() {
+    let repeated = "automation trigger actions run automation trigger actions\n".repeat(6);
+    let directory = project(&[
+        (
+            "pkg/components/automation/__init__.py",
+            &"def setup(): pass  # automation trigger actions run\n".repeat(4),
+        ),
+        ("pkg/components/automation/entity.py", repeated.as_str()),
+        ("pkg/components/zha/sensor.py", "voltage = None\n"),
+        ("pkg/components/zha/number.py", "level = None\n"),
+        ("pkg/core.py", "class Core: pass\n"),
+    ]);
+    let ranked = ranked_paths(
+        directory.path(),
+        "How does the automation integration trigger and run actions?",
+    );
+    assert_eq!(
+        ranked[0], "pkg/components/automation/__init__.py",
+        "{ranked:?}"
+    );
+}
+
+#[test]
+fn a_file_name_whose_words_are_apart_in_the_question_still_counts() {
+    let directory = project(&[
+        (
+            "pkg/helpers/entity_registry.py",
+            "ids = {}\nunique = True\n",
+        ),
+        (
+            "pkg/components/knx/entity.py",
+            "ids = {}\nunique = True\nregistry = None\n",
+        ),
+        ("pkg/components/knx/sensor.py", "level = None\n"),
+        ("pkg/core.py", "class Core: pass\n"),
+    ]);
+    let ranked = ranked_paths(
+        directory.path(),
+        "How are entity ids kept unique in the registry?",
+    );
+    assert_eq!(ranked[0], "pkg/helpers/entity_registry.py", "{ranked:?}");
+}
+
+/// Ranks cold and warm, checks that both agree, and returns the ranking.
+fn ranked_cold_and_warm(root: &Path, question: &str) -> Vec<wherein::Ranked> {
+    let cold = wherein::rank(root, Files::Git, question).unwrap();
+    let warm = wherein::Workspace::open(root)
+        .unwrap()
+        .rank(Files::Git, question)
+        .unwrap();
+    assert_eq!(cold, warm, "{question}");
+    cold
+}
+
+/// The paths that `question` names, best first.
+fn named_paths(root: &Path, question: &str) -> Vec<String> {
+    ranked_cold_and_warm(root, question)
+        .into_iter()
+        .filter(|entry| entry.reason.as_deref() == Some("named in the task"))
+        .map(|entry| entry.path)
+        .collect()
+}
+
+#[test]
+fn a_path_inside_a_longer_path_is_not_named() {
+    let directory = project(&[
+        ("a.rs", "pub fn one() {}\n"),
+        ("data.rs", "pub fn two() {}\n"),
+        ("src/app.ts", "export const one = 1;\n"),
+        ("src/app.tsx", "export const two = 2;\n"),
+        ("rc/view.ts", "export const three = 3;\n"),
+        ("src/view.ts", "export const four = 4;\n"),
+    ]);
+    let root = directory.path();
+    for (question, expected) in [
+        ("why does src/app.tsx crash", &["src/app.tsx"][..]),
+        ("why does src/app.ts crash", &["src/app.ts"]),
+        ("see `src/app.ts`.", &["src/app.ts"]),
+        ("at boot (src/app.ts:14:3)", &["src/app.ts"]),
+        ("in /home/me/project/src/app.ts", &["src/app.ts"]),
+        ("why does data.rs fail", &["data.rs"]),
+        ("why does a.rs fail", &["a.rs"]),
+        ("why does nothing fail", &[]),
+    ] {
+        assert_eq!(named_paths(root, question), expected, "{question}");
+    }
+    // `rc/view.ts` shares only its file name with the path that is meant.
+    let ranked = ranked_cold_and_warm(root, "why does src/view.ts crash");
+    assert_eq!(ranked[0].path, "src/view.ts");
+    assert!(ranked[0].score > ranked[1].score, "{ranked:?}");
+}
+
+#[test]
+fn a_windows_path_names_the_same_file_as_a_unix_path() {
+    let directory = project(&[
+        ("pkg/hue/__init__.py", "level = 1\n"),
+        ("pkg/zha/__init__.py", "level = 2\n"),
+        ("pkg/core.py", "level = 3\n"),
+    ]);
+    let root = directory.path();
+    let unix = ranked_cold_and_warm(root, "why does pkg/hue/__init__.py fail");
+    assert_eq!(unix[0].path, "pkg/hue/__init__.py");
+    assert!(unix[0].score > unix[1].score, "{unix:?}");
+    for question in [
+        r"why does pkg\hue\__init__.py fail",
+        // As a path is written in JSON and in many logs.
+        r"why does pkg\\hue\\__init__.py fail",
+    ] {
+        assert_eq!(ranked_cold_and_warm(root, question), unix, "{question}");
+    }
+    let absolute = ranked_cold_and_warm(root, r#"File "C:\work\pkg\zha\__init__.py", line 3"#);
+    assert_eq!(absolute[0].path, "pkg/zha/__init__.py", "{absolute:?}");
+    assert!(absolute[0].score > absolute[1].score, "{absolute:?}");
+}
+
+#[test]
+fn a_file_is_named_in_text_written_without_spaces() {
+    let directory = project(&[
+        ("src/app.ts", "export const one = 1;\n"),
+        ("src/café.ts", "export const two = 2;\n"),
+        ("src/other.ts", "export const three = 3;\n"),
+    ]);
+    let root = directory.path();
+    for question in [
+        "请修复app.ts文件",
+        "请修复src/app.ts文件",
+        "app.tsを直して",
+        "app.ts를 고쳐줘",
+    ] {
+        assert_eq!(named_paths(root, question), ["src/app.ts"], "{question}");
+    }
+    assert_eq!(named_paths(root, "CAFÉ.ts is slow"), ["src/café.ts"]);
+    // Letters of a script with spaces still belong to the name.
+    for question in ["fix éapp.ts now", "fix app.tsé now"] {
+        assert!(named_paths(root, question).is_empty(), "{question}");
+    }
+}
+
+#[test]
+fn a_file_that_cannot_be_sent_does_not_shrink_the_ones_that_can() {
+    let body: String = (0..400)
+        .map(|line| format!("def ledger_{line}(): return 'refund ledger {line}'\n"))
+        .collect();
+    // Larger than the most that is read of one file, so it is listed but never sent.
+    let oversized = "north south ".repeat(30_000);
+    let directory = project(&[
+        ("ledger.py", body.as_str()),
+        ("export.txt", oversized.as_str()),
+        ("plan.md", "# Plan\nnothing\n"),
+        ("notes.py", "x = 1\n"),
+    ]);
+    let bytes_sent = |question: &str| {
+        let cold = gather(directory.path(), question, Budget::ASK).unwrap();
+        let warm = wherein::Workspace::open(directory.path())
+            .unwrap()
+            .gather(Files::Git, question, Budget::ASK)
+            .unwrap();
+        assert_eq!(cold, warm, "{question}");
+        assert!(cold.attached().iter().all(|f| f.path != "export.txt"));
+        cold.attached()
+            .iter()
+            .find(|file| file.path == "ledger.py")
+            .expect("ledger.py is attached")
+            .bytes
+    };
+    let alone = bytes_sent("how does the refund ledger work");
+    assert!(alone > 4096, "{alone}");
+    let with_oversized = bytes_sent("how does the refund ledger work, as in export.txt");
+    assert!(with_oversized > 4096, "{with_oversized}");
+    // A file that is named and can be sent does take the lead.
+    let with_named = bytes_sent("how does the refund ledger work, as in plan.md");
+    assert!(with_named < 4096, "{with_named}");
+}
+
+#[test]
+fn an_agent_outline_shows_definitions_named_with_another_plural() {
+    let mut body: String = (0..40)
+        .map(|index| format!("def helper_{index}():\n    return {index}\n"))
+        .collect();
+    body.push_str("def purge_entries():\n    return 0\n");
+    body.push_str("def classify_tries():\n    return 0\n");
+    let directory = project(&[("pkg/store.py", body.as_str()), ("pkg/x.py", "y = 1\n")]);
+    let outline = |question: &str| {
+        gather(directory.path(), question, Budget::AGENT)
+            .unwrap()
+            .text()
+            .to_owned()
+    };
+    let text = outline("how is an entry removed from the store");
+    assert!(text.contains("purge_entries"), "{text}");
+    assert!(!text.contains("classify_tries"), "{text}");
+    let text = outline("what does the store do");
+    assert!(!text.contains("purge_entries"), "{text}");
+}
+
+#[test]
+fn two_words_in_a_row_find_the_definition_they_name_together() {
+    let mut files = vec![
+        (
+            "app/core.py".to_owned(),
+            "class StateMachine:\n    def read(self):\n        return None\n".to_owned(),
+        ),
+        (
+            "app/purge.py".to_owned(),
+            "def purge_queue():\n    return None\n".to_owned(),
+        ),
+        // Only uses the name, many times over.
+        (
+            "app/user.py".to_owned(),
+            "from .core import StateMachine\n".to_owned() + &"StateMachine().read()\n".repeat(40),
+        ),
+        (
+            "app/washer/entity.py".to_owned(),
+            "machine = machine_of(machine)\nmachine.state = machine.name\n".repeat(20),
+        ),
+    ];
+    for index in 0..60 {
+        files.push((
+            format!("app/part_{index}/entity.py"),
+            format!("def value_{index}(state):\n    return state.value\n"),
+        ));
+    }
+    let borrowed: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    let directory = project(&borrowed);
+    for (question, expected) in [
+        (
+            "Where is the state machine that keeps values?",
+            "app/core.py",
+        ),
+        ("where do the state machines live", "app/core.py"),
+        ("what empties the purge queue?", "app/purge.py"),
+    ] {
+        let ranked = ranked_cold_and_warm(directory.path(), question);
+        assert_eq!(ranked[0].path, expected, "{question}: {ranked:?}");
+    }
+}

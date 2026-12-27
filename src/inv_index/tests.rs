@@ -98,6 +98,11 @@ fn inverted_index_matches_cold_rank_and_gather_bit_for_bit() {
         "check **Dockerfile** and @Dockerfile",
         "at com.acme.shop.orders.internal.service.impl.v2.handlers.util.x.OrderController.createOrder(OrderController.java:42)",
         "broken (a.b.c.d.e.f.g.h.i.j.k.config.ts) import",
+        r"why does src\billing\refund.rs fail",
+        r#"{"file":"C:\\work\\src\\billing\\retry.rs"}"#,
+        "src/billing/refund.rsx and xsrc/other.rs",
+        "请修复refund.rs文件",
+        "docs/über-guide.mdを直して",
     ];
     for q in queries {
         let cold_rank = crate::rank(root, Files::Listed(paths.clone()), q).unwrap();

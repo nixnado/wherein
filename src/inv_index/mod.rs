@@ -26,8 +26,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::{
     definitions::each_definition_bytes,
     rank::{
-        CacheScratch, CachedScan, MAX_TERMS, Reason, Scratch, defines, definition_bloom,
-        scan_for_cache,
+        CacheScratch, CachedScan, MAX_TERMS, NamedBy, Reason, Scratch, defines, definition_bloom,
+        is_name_char, scan_for_cache,
     },
     read::{DirCursor, FileStamp, ReadBudget, ReadOutcome},
 };
@@ -72,16 +72,11 @@ fn def_set_hash(defines: &[u64]) -> u64 {
     if out == 0 { 1 } else { out }
 }
 
-#[inline]
-pub(super) fn is_mention_word_char(ch: char) -> bool {
-    ch.is_alphanumeric() || matches!(ch, '_' | '-')
-}
-
 /// Classifies a path's basename identically for both monolithic and chunked index builds:
 /// returns `Some(hash)` for normal basenames indexed in `basename_hashes`, or `None` for
 /// short, delimited, or heavily punctuated basenames (`> 7` non-word chars, which could span more
 /// than `MAX_WINDOW = 16` boundary steps inside a punctuated prompt chunk) placed in
-/// `special_basename_docs` and checked directly with `rank::mentions()`.
+/// `special_basename_docs` and checked directly with `Query::named_by()`.
 #[inline]
 fn classify_basename(path: &str) -> Option<u64> {
     let raw_base = path.rsplit('/').next().unwrap_or(path);
@@ -94,11 +89,7 @@ fn classify_basename(path: &str) -> Option<u64> {
         || base_lower
             .bytes()
             .any(|b| b.is_ascii_whitespace() || matches!(b, b':' | b'"' | b'\'' | b'`' | b'\\'))
-        || base_lower
-            .chars()
-            .filter(|&ch| !is_mention_word_char(ch))
-            .count()
-            > 7
+        || base_lower.chars().filter(|&ch| !is_name_char(ch)).count() > 7
     {
         None
     } else {
@@ -331,7 +322,7 @@ impl Default for QueryScratch {
 #[derive(Clone, Copy)]
 struct CandidateAccum {
     doc_id: u32,
-    named_kind: u8, // 0 = none, 1 = NAMED_BY_FILE_NAME, 2 = NAMED
+    named: Option<NamedBy>,
     path_mask: u32,
     def_any_mask: u32,
     def_exact_mask: u32,
@@ -343,7 +334,7 @@ impl CandidateAccum {
     fn new(doc_id: u32) -> Self {
         Self {
             doc_id,
-            named_kind: 0,
+            named: None,
             path_mask: 0,
             def_any_mask: 0,
             def_exact_mask: 0,

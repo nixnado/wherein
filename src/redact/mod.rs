@@ -17,10 +17,12 @@ use aho_corasick::AhoCorasick;
 use regex::Regex;
 
 use scanners::{
-    each_bare_bearer, each_curl_password, each_flag_secret, each_header_secret, each_markup_secret,
-    each_quoted_key_value, each_sensitive_assignment, each_yaml_block_secret,
-    may_match_auth_header, may_match_twilio_sk, may_match_url_password, may_match_word_prefix,
-    may_match_xox, replace_spans,
+    each_bare_bearer, each_call_secret, each_client_password, each_curl_password,
+    each_declared_secret, each_directive_secret, each_expansion_default, each_flag_secret,
+    each_header_secret, each_markup_secret, each_named_value, each_operator_default,
+    each_or_default, each_quoted_key_value, each_secure_string, each_sensitive_assignment,
+    each_sql_password, each_yaml_block_secret, may_match_auth_header, may_match_twilio_sk,
+    may_match_url_password, may_match_word_prefix, may_match_xox, replace_spans,
 };
 
 pub(crate) const MARK: &str = "[redacted]";
@@ -54,7 +56,7 @@ const PATTERNS: &[&str] = &[
     r"\bgithub_pat_[A-Za-z0-9_]{22,}\b",
     r"\bglpat-[A-Za-z0-9_-]{20,}\b",
     r"\bsk-[A-Za-z0-9_-]{20,}\b",
-    r"\bxox[abprs]-[A-Za-z0-9-]{10,}\b",
+    r"\bxox[a-eprs]-[A-Za-z0-9%-]{10,}\b",
     r"\bAIza[0-9A-Za-z_-]{35,}\b",
     r"\bnpm_[A-Za-z0-9]{36}\b",
     r"\b[sr]k_(?:live|test)_[A-Za-z0-9]{20,}\b",
@@ -106,21 +108,37 @@ const PATTERNS: &[&str] = &[
     r"\bdapi[a-f0-9]{32}",
     r"\b[0-9]{8,10}:AA[A-Za-z0-9_-]{33}",
     r"\br8_[A-Za-z0-9]{37}",
-    // 46: A bare `Bearer <token>` outside an `Authorization:` header. The zero-regex scanner
+    // 46..57: New Relic, PlanetScale, EasyPost, Square, HubSpot, Fly.io, 1Password service account,
+    // Amazon Bedrock and Typeform tokens, Google OAuth refresh tokens, and the private part of a
+    // PuTTY key.
+    r"\bNRAK-[A-Z0-9]{27}\b",
+    r"\bpscale_(?:tkn|pw|oauth)_[A-Za-z0-9_.=-]{32,}",
+    r"\bEZ[AT]K[A-Za-z0-9]{54}\b",
+    r"\bsq0(?:atp|csp)-[A-Za-z0-9_-]{22,}",
+    r"\bpat-(?:na|eu)[0-9]-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\b",
+    r"\bfm[12]_[A-Za-z0-9+/_-]{100,}={0,2}",
+    r"\bops_eyJ[A-Za-z0-9+/_-]{200,}={0,2}",
+    r"\bABSK[A-Za-z0-9+/]{100,}={0,2}",
+    r"\btfp_[A-Za-z0-9_.-]{50,}",
+    r"\b1//0[A-Za-z0-9_-]{60,}",
+    r"(Private-Lines: [0-9]+\r?\n)[A-Za-z0-9+/=]+(?:\r?\n[A-Za-z0-9+/=]+)*(\r?\nPrivate-MAC|\s*\z)",
+    // 57: The signature of an Azure shared access URL, which grants access on its own.
+    r"([?&;]sig=)[A-Za-z0-9%+/_-]{40,}={0,2}",
+    // 58: A bare `Bearer <token>` outside an `Authorization:` header. The zero-regex scanner
     // `each_bare_bearer` also skips all-lowercase English words (e.g. `bearer responsibilities`).
     r#"(?i)((?-u:\b)bearer[ \t]+)[A-Za-z0-9._~+/=-]{16,}"#,
-    // 47: A value assigned to a name that ends in a sensitive word (`KEY`: snake, kebab, dotted,
+    // 59: A value assigned to a name that ends in a sensitive word (`KEY`: snake, kebab, dotted,
     // camelCase or PascalCase), as in an environment dump,
     // connection string, or config file. `max_tokens: 4096` does not end in one, so it is left
     // alone. The scanner in `each_sensitive_assignment` also skips obvious code syntax (type
     // annotations, function calls, comparison operators, and inline prose) so ordinary source code
     // is not mangled.
     concat!(
-        r#"((?:(?i-u:\b(?:[a-z0-9]+[_.-])*(?:secret|token|password|passwd|passphrase|pwd|db[_-]?pass|(?:smtp|email|mail|mysql|postgres|redis|ftp)[_-]?pass|(?:api|access|account|private|secret|signing|encryption|master|session|auth|client|hmac|webhook|app)[_-]?key|secret[_-]?key[_-]?base|credentials?))|(?-u:[A-Za-z0-9])(?:S(?i-u:ecret|ecret[_-]?key|ecret[_-]?key[_-]?base|igning[_-]?key|ession[_-]?key|mtp[_-]?pass)|T(?i-u:oken)|P(?i-u:assword|asswd|assphrase|wd|rivate[_-]?key|ostgres[_-]?pass)|D(?i-u:b[_-]?pass)|A(?i-u:pi[_-]?key|ccess[_-]?key|ccount[_-]?key|uth[_-]?key|pp[_-]?key)|E(?i-u:ncryption[_-]?key|mail[_-]?pass)|M(?i-u:aster[_-]?key|(?:ail|ysql)[_-]?pass)|R(?i-u:edis[_-]?pass)|F(?i-u:tp[_-]?pass)|C(?i-u:lient[_-]?key|redentials?)|H(?i-u:mac[_-]?key)|W(?i-u:ebhook[_-]?key)))(?:\\?["'])?\s*[=:]\s*)(?:(?:"#,
+        r#"((?:(?i-u:\b(?:[a-z0-9]*[_.-])*(?:secret|token|password|passwd|passphrase|pwd|db[_-]?pass|(?:smtp|email|mail|mysql|postgres|redis|ftp|ssh|sudo|become)[_-]?pass|(?:api|access|account|private|secret|signing|encryption|master|session|auth|client|hmac|webhook|app)[_-]?key|secret[_-]?key[_-]?base|credentials?))|(?-u:[A-Za-z0-9])(?:S(?i-u:ecret|ecret[_-]?key|ecret[_-]?key[_-]?base|igning[_-]?key|ession[_-]?key|mtp[_-]?pass|sh[_-]?pass|udo[_-]?pass)|B(?i-u:ecome[_-]?pass)|T(?i-u:oken)|P(?i-u:assword|asswd|assphrase|wd|rivate[_-]?key|ostgres[_-]?pass)|D(?i-u:b[_-]?pass)|A(?i-u:pi[_-]?key|ccess[_-]?key|ccount[_-]?key|uth[_-]?key|pp[_-]?key)|E(?i-u:ncryption[_-]?key|mail[_-]?pass)|M(?i-u:aster[_-]?key|(?:ail|ysql)[_-]?pass)|R(?i-u:edis[_-]?pass)|F(?i-u:tp[_-]?pass)|C(?i-u:lient[_-]?key|redentials?)|H(?i-u:mac[_-]?key)|W(?i-u:ebhook[_-]?key)))(?:[_-]?[0-9]{1,2}|[_-](?i-u:prod|production|staging|stage|dev|test|live))?(?:\\?["'])?\s*[=:]\s*)(?:(?:"#,
         string_literal!(),
         r#")(?:\s*\+\s*(?:"#,
         string_literal!(),
-        r#"))*|`[^`\n]*`|[^\s"';]+)"#
+        r#"))*|`(?:\\[\s\S]|[^`\\])*`|`[^`\n]*`|[^\s"';]+)"#
     ),
 ];
 
@@ -171,6 +189,18 @@ const REPLACEMENTS: &[&str] = &[
     MARK,
     MARK,
     MARK,
+    MARK,
+    MARK,
+    MARK,
+    MARK,
+    MARK,
+    MARK,
+    MARK,
+    MARK,
+    MARK,
+    MARK,
+    MARK_KEEP_2,
+    MARK_KEEP_1,
     MARK_KEEP_1,
     MARK_KEEP_1,
 ];
@@ -269,6 +299,22 @@ const PREFILTER_NEEDLES: &[(&[u8], usize)] = &[
     (b"dapi", 43),
     (b":AA", 44),
     (b"r8_", 45),
+    (b"NRAK-", 46),
+    (b"pscale_", 47),
+    (b"EZAK", 48),
+    (b"EZTK", 48),
+    (b"sq0atp-", 49),
+    (b"sq0csp-", 49),
+    (b"pat-na", 50),
+    (b"pat-eu", 50),
+    (b"fm1_", 51),
+    (b"fm2_", 51),
+    (b"ops_eyJ", 52),
+    (b"ABSK", 53),
+    (b"tfp_", 54),
+    (b"1//0", 55),
+    (b"Private-Lines: ", 56),
+    (b"sig=", 57),
 ];
 
 /// Short markers that ordinary words end or start with, as `(rule, prefix, shortest tail)`: the
@@ -278,6 +324,7 @@ const GUARDED_PREFIXES: &[(usize, &[u8], usize)] = &[
     (10, b"eyJ", 26),
     (14, b"hf_", 20),
     (15, b"SG.", 66),
+    (57, b"sig=", 40),
 ];
 
 /// Reports the start and end of every span of a text to replace, in order.
@@ -288,11 +335,21 @@ const SCANNERS: &[Scanner] = &[
     each_bare_bearer,
     each_yaml_block_secret,
     each_sensitive_assignment,
+    each_declared_secret,
+    each_directive_secret,
     each_quoted_key_value,
     each_markup_secret,
     each_header_secret,
     each_flag_secret,
     each_curl_password,
+    each_client_password,
+    each_expansion_default,
+    each_operator_default,
+    each_or_default,
+    each_call_secret,
+    each_named_value,
+    each_sql_password,
+    each_secure_string,
 ];
 
 static PREFILTER: LazyLock<AhoCorasick> = LazyLock::new(|| {
@@ -371,25 +428,19 @@ pub(crate) fn collect_secret_spans(text: &str, spans: &mut Vec<(usize, usize)>) 
         let index = mask.trailing_zeros() as usize;
         mask &= mask - 1;
         let compiled = rule(index);
-        match index {
-            AUTH_HEADER_RULE => {
-                for captures in compiled.captures_iter(text) {
-                    if let (Some(whole), Some(prefix)) = (captures.get(0), captures.get(1)) {
-                        spans.push((prefix.end(), whole.end()));
-                    }
-                }
-            }
-            URL_PASSWORD_RULE => {
-                for captures in compiled.captures_iter(text) {
-                    if let (Some(prefix), Some(suffix)) = (captures.get(1), captures.get(2)) {
-                        spans.push((prefix.end(), suffix.start()));
-                    }
-                }
-            }
-            _ => {
-                for found in compiled.find_iter(text) {
-                    spans.push((found.start(), found.end()));
-                }
+        if REPLACEMENTS[index] == MARK {
+            spans.extend(
+                compiled
+                    .find_iter(text)
+                    .map(|found| (found.start(), found.end())),
+            );
+            continue;
+        }
+        // What the rule keeps: its first group and, if it has one, its second.
+        for captures in compiled.captures_iter(text) {
+            if let (Some(whole), Some(prefix)) = (captures.get(0), captures.get(1)) {
+                let end = captures.get(2).map_or(whole.end(), |suffix| suffix.start());
+                spans.push((prefix.end(), end));
             }
         }
     }
@@ -679,6 +730,9 @@ mod tests {
             "MAIL_PASS",
             "RedisPass",
             "render_pass",
+            "ssh_pass",
+            "BecomePass",
+            "SudoPass",
             "credential",
             "credentials",
             "key",
@@ -735,6 +789,7 @@ mod tests {
             "\"c3\"\n+ r#\"c4\"# +b\"c5\"",
             "\"c6\" + bare",
             "`v21\n",
+            "`v\\`22\nx`",
             "\\",
         ];
         let mut seed = 0x5eed_cafe_1234_5678u64;
@@ -784,6 +839,7 @@ mod tests {
             secrets(two_keys),
             "a\n[redacted]\nfn keep_me() {}\n[redacted]\nb"
         );
+        let long = "0123456789abcdefghijABCDEFGHIJ".repeat(8);
         let samples = [
             "-----BEGIN PRIVATE KEY-----\nAAA\n-----END PRIVATE KEY-----",
             "ASIAIOSFODNN7EXAMPLE",
@@ -847,6 +903,21 @@ mod tests {
             concat!("dapi", "0123456789abcdef0123456789abcdef"),
             concat!("123456789:", "AA0123456789abcdefghijABCDEFGHIJ012"),
             concat!("r8_", "0123456789abcdefghijABCDEFGHIJ0123456"),
+            concat!("NRAK-", "0123456789ABCDEFGHIJKLMNOPQ"),
+            concat!("pscale_", "tkn_0123456789abcdefghijABCDEFGHIJ0123456789"),
+            concat!(
+                "EZAK",
+                "0123456789abcdefghijABCDEFGHIJ0123456789abcdefghijABCD"
+            ),
+            concat!("sq0csp-", "0123456789abcdefghijABCDEFGHIJ0123456789abc"),
+            concat!("pat-na1-", "01234567-89ab-cdef-0123-456789abcdef"),
+            &format!("fm2_{long}"),
+            &format!("ops_eyJ{long}"),
+            &format!("ABSK{long}"),
+            &format!("tfp_{long}"),
+            &format!("1//0{long}"),
+            "Private-Lines: 1\nAAAA\nPrivate-MAC: 00",
+            "?sig=0123456789abcdefghijABCDEFGHIJ0123456789abc%3D",
         ];
         assert_eq!(samples.len(), FIXED_RULE_COUNT);
         for (rule_index, sample) in samples.iter().enumerate() {
@@ -887,18 +958,22 @@ mod tests {
             .collect()
     }
 
+    /// Checks that `scan` reports the value of every match of `reference` that `counts`, given the
+    /// text before the value, the value and the text after it.
     fn assert_scanner_matches(
         reference: &Regex,
         inputs: &[String],
+        counts: impl Fn(&str, &str, &str) -> bool,
         scan: impl Fn(&str, &mut dyn FnMut(usize, usize)),
     ) {
         for input in inputs {
             let expected: Vec<(usize, usize)> = reference
                 .captures_iter(input)
                 .map(|found| {
-                    let value = found.get(1).expect("value group");
+                    let value = found.iter().skip(1).flatten().next().expect("value");
                     (value.start(), value.end())
                 })
+                .filter(|&(start, end)| counts(&input[..start], &input[start..end], &input[end..]))
                 .collect();
             let mut actual = Vec::new();
             scan(input, &mut |start, end| actual.push((start, end)));
@@ -919,7 +994,7 @@ mod tests {
     #[test]
     fn quoted_key_scanner_matches_reference_regex_on_random_inputs() {
         let reference = Regex::new(&format!(
-            r#"["'][A-Za-z0-9_.-]*{}["']\s*(?:,|=>|\]\s*(?:\|\|=|:=|=))\s*((?:{literal})(?:\s*\+\s*(?:{literal}))*)"#,
+            r#"["'][A-Za-z0-9_.-]*{}["'](?:\s*(?:,|=>|\]\s*(?:\|\|=|:=|=))|\s+(?i-u:value)=)\s*((?:{literal})(?:\s*\+\s*(?:{literal}))*)"#,
             key_pattern(),
             literal = string_literal!()
         ))
@@ -935,7 +1010,9 @@ mod tests {
                 ],
                 &["\"", "'", "", "x\""],
                 &["", " ", "\n"],
-                &[",", "=>", "]", "] =", "]||=", "] :=", "=", ":", "];"],
+                &[
+                    ",", "=>", "]", "] =", "]||=", "] :=", "=", ":", "];", "value=", " Value=",
+                ],
                 &["", " ", "\t"],
                 &[
                     "\"v1\"",
@@ -972,19 +1049,30 @@ mod tests {
                     "`v21\n",
                     "\\",
                 ],
-                &["", ")", ";", ",\n"],
+                &["", ")", ";", ",\n", " :"],
             ],
             20_000,
         );
-        assert_scanner_matches(&reference, &inputs, |text, each| {
-            each_quoted_key_value(text, each);
-        });
+        assert_scanner_matches(
+            &reference,
+            &inputs,
+            |_, value, after| {
+                !matches!(value, "\"\"" | "''")
+                    && !after.trim_start_matches([' ', '\t']).starts_with(':')
+            },
+            |text, each| {
+                each_quoted_key_value(text, each);
+            },
+        );
     }
 
     #[test]
     fn markup_scanner_matches_reference_regex_on_random_inputs() {
-        let reference = Regex::new(&format!(r"<[A-Za-z0-9_.-]*{}>([^<\n]+)</", key_pattern()))
-            .expect("reference regex");
+        let reference = Regex::new(&format!(
+            r"<[A-Za-z0-9_.-]*{}>(?:(<!\[CDATA\[(?s:.*?)(?:\]\]>|\z))|([^<\n]+)</)",
+            key_pattern()
+        ))
+        .expect("reference regex");
         let inputs = random_key_inputs(
             0xfeed_f00d,
             &[
@@ -995,14 +1083,499 @@ mod tests {
                     "password", "Password", "Secret", "token", "name", "apiKey", "KEY",
                 ],
                 &[">", "", " >", ">>"],
-                &["v1", "", "a b", "${env.PW}", "x>y", "line\nnext"],
+                &[
+                    "v1",
+                    "",
+                    "a b",
+                    "${env.PW}",
+                    "x>y",
+                    "line\nnext",
+                    "<![CDATA[a<b\nc]]>",
+                    "<![CDATA[]]>",
+                    "<![CDATA[open",
+                ],
                 &["</password>", "</", "<", "<x/>", "", "</>"],
             ],
             20_000,
         );
-        assert_scanner_matches(&reference, &inputs, |text, each| {
-            each_markup_secret(text, each);
+        assert_scanner_matches(
+            &reference,
+            &inputs,
+            |_, value, _| value != "<![CDATA[]]>",
+            |text, each| {
+                each_markup_secret(text, each);
+            },
+        );
+    }
+
+    /// The text between the first and the last quote.
+    fn between_quotes(literal: &str) -> &str {
+        let quotes = ['"', '\''];
+        let start = literal.find(quotes).expect("opening quote") + 1;
+        let end = literal.rfind(quotes).expect("closing quote");
+        literal.get(start..end).unwrap_or_default()
+    }
+
+    fn generated(value: &str, shortest: usize) -> bool {
+        value.len() >= shortest
+            && value.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && value.contains(|c: char| c.is_ascii_digit())
+            && value.contains(|c: char| c.is_ascii_alphabetic())
+    }
+
+    #[test]
+    fn named_element_scanner_matches_reference_regex_on_random_inputs() {
+        let reference = Regex::new(&format!(
+            r#"(?:<[A-Za-z0-9_.-]*{key}|["'][A-Za-z0-9_.-]*{key}["']|>[A-Za-z0-9_.-]*{key}</key>\s*<string)>([^<\n]+)</"#,
+            key = key_pattern(),
+        ))
+        .expect("reference regex");
+        let inputs = random_key_inputs(
+            0x9e37_79b9,
+            &[
+                &["<a name=\"", "<a x='", "<key>", "<", "\"", " "],
+                &["", "db.", "_", "é"],
+                &["password", "ApiKey", "TOKEN_PROD", "name"],
+                &[
+                    "\"",
+                    "'",
+                    "</key>\n <string",
+                    "</key><string",
+                    "</key>x<string",
+                    "",
+                ],
+                &[">", ">", " >"],
+                &["hunter2-raw", "Your password 1", "v", ""],
+                &["</a>", "</string>", "\n", "<b/>"],
+            ],
+            30_000,
+        );
+        assert_scanner_matches(
+            &reference,
+            &inputs,
+            |before, value, _| {
+                let tag = before.rfind('<').map_or("\"", |at| &before[at..]);
+                let is_key_tag = !tag.contains([' ', '"', '\'']) && tag != "<string>";
+                is_key_tag || (generated(value, 8) && !value.contains(char::is_whitespace))
+            },
+            |text, each| each_markup_secret(text, each),
+        );
+    }
+
+    #[test]
+    fn default_scanners_match_reference_regexes_on_random_inputs() {
+        let key = key_pattern();
+        let literal = r#"(?:"(?:\\[^\n]|""|[^"\\\n])*"|"[^"\n]*"|'(?:\\[^\n]|''|[^'\\\n])*'|'[^'\n]*'|"""(?s:.*?)(?:"""|\z)|'''(?s:.*?)(?:'''|\z))"#;
+        let expansion = Regex::new(&format!(
+            r#"\$\{{[A-Za-z0-9_.-]*{key}:(?:([-=])?([^\s"'`${{}}<]+))\}}"#
+        ))
+        .expect("reference regex");
+        let operator = Regex::new(&format!(
+            r#"{key}["']?[)\]]?[ \t]*(?:\|\||\?[?:])\s*({literal})"#
+        ))
+        .expect("reference regex");
+        let or = Regex::new(&format!(r#"{key}["']?[)\]]?[ \t]* or [ \t]*({literal})"#))
+            .expect("reference regex");
+        let inputs = random_key_inputs(
+            0xdefa_0175,
+            &[
+                &["${", "$", "env.", "get(\"", "env['", "\n", "é"],
+                &["", "DB_", "_", "x"],
+                &["PASSWORD", "apiKey", "token_2", "name"],
+                &["", "", ")", "\")", "']", "\"", " "],
+                &[
+                    ":-", ":=", ":", ":?", "||", " || ", " ??\n", " ?: ", " or ", "or", "|", "||=",
+                ],
+                &[
+                    "hunter2",
+                    "0:8",
+                    "\"hunter2-raw\"",
+                    "'a1b2c3d4'",
+                    "\"none\"",
+                    "\"\"",
+                    "'open1234",
+                    "$X",
+                    "",
+                    ">8",
+                    "\"a1''b2c3d\\\"4\"",
+                ],
+                &["}", "}", "", " ", "\n"],
+            ],
+            40_000,
+        );
+        for input in &inputs {
+            let expected: Vec<_> = expansion
+                .captures_iter(input)
+                .filter_map(|found| {
+                    let value = found.get(2)?;
+                    let text = value.as_str();
+                    let is_value = text.starts_with(|c: char| c.is_ascii_alphanumeric())
+                        && !text.chars().all(|c| c.is_ascii_digit() || c == ':');
+                    (found.get(1).is_some() || is_value).then(|| (value.start(), value.end()))
+                })
+                .collect();
+            let mut actual = Vec::new();
+            each_expansion_default(input, &mut |start, end| actual.push((start, end)));
+            assert_eq!(actual, expected, "mismatch on {input:?}");
+        }
+        let counts = |_: &str, value: &str, _: &str| generated(between_quotes(value), 8);
+        assert_scanner_matches(&operator, &inputs, counts, |text, each| {
+            each_operator_default(text, each);
         });
+        assert_scanner_matches(&or, &inputs, counts, |text, each| {
+            each_or_default(text, each)
+        });
+    }
+
+    #[test]
+    fn call_scanner_matches_reference_regex_on_random_inputs() {
+        let reference = Regex::new(&format!(
+            r#"{}[({{]((?:{literal})(?:\s*\+\s*(?:{literal}))*)"#,
+            key_pattern(),
+            literal = string_literal!()
+        ))
+        .expect("reference regex");
+        let inputs = random_key_inputs(
+            0xca11_ab1e,
+            &[
+                &["x.", "", "std::string ", "get_", "é"],
+                &["", "set", "_", "my-"],
+                &["Password", "token", "API_KEY", "tokens"],
+                &["(", "{", "(", " (", "(("],
+                &[
+                    "\"hunter2-raw\"",
+                    "'a1b2c3d4'",
+                    "\"Your token\"",
+                    "\"\"",
+                    "x",
+                    "\"a1b2\" + 'c3d4'",
+                    "'open",
+                ],
+                &[")", "}", ", 1)", "\n"],
+            ],
+            30_000,
+        );
+        assert_scanner_matches(
+            &reference,
+            // A prefixed literal is not taken for an argument, so it is not in the inputs.
+            &inputs,
+            |_, value, _| generated(between_quotes(value), 8),
+            |text, each| each_call_secret(text, each),
+        );
+    }
+
+    #[test]
+    fn named_value_scanner_matches_reference_regex_on_random_inputs() {
+        let quoted = r#""(?:\\[^\n]|""|[^"\\\n])*"|"[^"\n]*"|'(?:\\[^\n]|''|[^'\\\n])*'|'[^'\n]*'"#;
+        let reference = Regex::new(&format!(
+            r#"(?i-u:\bname|\bkey)["']?[ \t]*:[ \t]*["']?[A-Za-z0-9_.-]*{}["']?(?:\s*,\s*|\s+)(?:["'](?i-u:value)["'][ \t]*:[ \t]*({quoted})|(?i-u:value)[ \t]*:[ \t]*(?:({quoted})|([^\s"'$<{{\[&*|>#!`]\S*(?:[ \t]+[^\s#]\S*)*)))"#,
+            key_pattern(),
+        ))
+        .expect("reference regex");
+        let inputs = random_key_inputs(
+            0x7a3e_d0a1,
+            &[
+                &["- ", "{\"", "", "'", "x", "é"],
+                &["name", "Key", "key", "id"],
+                &[":", ": ", "\": \"", "':'", " :"],
+                &["", "DB_", "_"],
+                &["PASSWORD", "ApiKey", "host"],
+                &["\n  ", "\", \"", "',\n'", ",", "\"\r\n", ""],
+                &["value", "Value", "valueFrom", "\"value"],
+                &[": ", "\": ", "\":", ":", " "],
+                &[
+                    "hunter2",
+                    "hun ter2 # note",
+                    "\"hunter2\"",
+                    "'hun''ter2'",
+                    "\"open",
+                    "$(X)",
+                    "a#b #",
+                    "\"\"",
+                    "{{ x }}",
+                    "é1 é",
+                ],
+                &["\n", "}", "\r\n", "", " "],
+            ],
+            60_000,
+        );
+        assert_scanner_matches(
+            &reference,
+            &inputs,
+            |_, value, _| !matches!(value, "\"\"" | "''"),
+            |text, each| each_named_value(text, each),
+        );
+    }
+
+    #[test]
+    fn sql_scanner_matches_reference_regex_on_random_inputs() {
+        let single =
+            r"'(?:\\[^\n]|[^\s'$%:{?<@\\])(?:\\[^\n]|''|[^'\\\n])*'|'[^\s'$%:{?<@][^'\n]*'";
+        let double = r#""[A-Za-z0-9](?:\\[^\n]|""|[^"\\\n])*"|"[A-Za-z0-9][^"\n]*""#;
+        let reference = Regex::new(&format!(
+            r"(?:^|[ \t\n])(?:(?i-u:identified)(?:[ \t]+\S+){{0,2}}?[ \t]+(?i-u:by)[ \t]+({single}|{double})|(?:PASSWORD|(?i-u:(?:with|encrypted|login)[ \t]+password))[ \t]+({single}))",
+        ))
+        .expect("reference regex");
+        let inputs = random_key_inputs(
+            0x0051_1bad,
+            &[
+                &["ALTER USER bob ", "x\n", "", " ", "é "],
+                &[
+                    "IDENTIFIED ",
+                    "identified\t",
+                    "WITH ",
+                    "encrypted ",
+                    "the ",
+                    "xwith ",
+                    "",
+                ],
+                &["with p ", "a b c ", "", ""],
+                &["BY", "by", "PASSWORD", "password", "Password"],
+                &[" ", "  ", "\n", ""],
+                &[
+                    "'hunter2'",
+                    "'hun''ter2'",
+                    "'%s'",
+                    "''",
+                    "' x'",
+                    "'open",
+                    "'{pw}'",
+                    "\"hunter2\"",
+                    "\"+pw+\"",
+                    "\"h\"\"2\"",
+                    "\"open",
+                ],
+                // One statement on a line: the words before `BY` may not hold another one.
+                &[";\n", "\n", " \n"],
+            ],
+            40_000,
+        );
+        assert_scanner_matches(
+            &reference,
+            &inputs,
+            |_, _, _| true,
+            |text, each| each_sql_password(text, each),
+        );
+    }
+
+    #[test]
+    fn secure_string_scanner_matches_reference_regex_on_random_inputs() {
+        let reference = Regex::new(
+            r#"ConvertTo-SecureString(?:[ \t]+-[A-Za-z]+){0,4}[ \t]+("[^"\n]*"|'[^'\n]*')"#,
+        )
+        .expect("reference regex");
+        let flags = &[
+            "",
+            " ",
+            " -String",
+            " -AsPlainText",
+            " -Force",
+            " -",
+            "\t-a-b",
+        ];
+        let inputs = random_key_inputs(
+            0x5ec0_4e57,
+            &[
+                &["$x = ", "", "é"],
+                &["ConvertTo-SecureString", "ConvertTo-SecureStrings"],
+                flags,
+                flags,
+                flags,
+                flags,
+                flags,
+                &[" ", "", "\n", "\t"],
+                &["\"hunter2\"", "'a b'", "\"\"", "\"$pw\"", "\"open", "$pw"],
+                &["", " -Force", "\n"],
+            ],
+            40_000,
+        );
+        assert_scanner_matches(
+            &reference,
+            &inputs,
+            |_, value, _| !matches!(value.as_bytes()[1], b'$' | b'"' | b'\''),
+            |text, each| each_secure_string(text, each),
+        );
+    }
+
+    #[test]
+    fn declaration_scanner_matches_reference_regex_on_random_inputs() {
+        let reference = Regex::new(&format!(
+            r#"{}(?:[ \t]*(?:=>|===?|!==?)|(?:\??[ \t]*:[ \t]*[A-Za-z&*\[?][A-Za-z0-9_&'.?*|<>\[\]: \t]*|[ \t]+(?i-u:string)[ \t]*|\[[A-Za-z0-9_]*\][ \t]*)=)[ \t]*((?:{literal})(?:\s*\+\s*(?:{literal}))*)"#,
+            key_pattern(),
+            literal = string_literal!()
+        ))
+        .expect("reference regex");
+        let inputs = random_key_inputs(
+            0xdec1_a7ed,
+            &[
+                &["", "let ", "x, ", "a: ", "\n", "é", "Kind::", "_"],
+                &["", "DB_", "my-", "x", "db."],
+                &["PASSWORD", "Password", "token", "apiKey", "name", "tokens"],
+                &[
+                    "", " ", "?", "[]", "[8]", "[N", " string", "\tString", "string",
+                ],
+                &[
+                    "",
+                    ": str",
+                    ":&'static str",
+                    ": a::B<c>",
+                    ":",
+                    ": ",
+                    ":: x",
+                    ": 8",
+                    ": a, b",
+                    ": [redacted]",
+                    ":?u",
+                    ": x\n",
+                    ": é",
+                ],
+                &["", " ", "\t"],
+                &[
+                    "=", "=", "==", "===", "!=", "!==", "=>", ":=", "<=", "====", "!=>",
+                ],
+                &["", " ", "\n"],
+                &[
+                    "\"hunter2-raw\"",
+                    "'a1b2c3d4'",
+                    "\"\"",
+                    "'x'",
+                    "\"ab\"",
+                    "\"open\n",
+                    "bare",
+                    "r#\"v1234567\"#",
+                    "\"a1\" + 'b234567'",
+                    "'''t1\nt2345'''",
+                    "\"token\"",
+                ],
+                &["", ";", "\n", " "],
+            ],
+            40_000,
+        );
+        assert_scanner_matches(
+            &reference,
+            &inputs,
+            |before, value, _| {
+                let before = before.trim_end_matches([' ', '\t']);
+                if ["=>", "==", "!="].iter().any(|end| before.ends_with(end)) {
+                    generated(between_quotes(value), 8)
+                } else {
+                    between_quotes(value).len() >= 2
+                }
+            },
+            |text, each| scanners::each_declared_secret_inner(text, false, each),
+        );
+    }
+
+    #[test]
+    fn directive_scanner_matches_reference_regex_on_random_inputs() {
+        let name = format!("[A-Za-z0-9_.-]*{}", key_pattern());
+        let literal = string_literal!();
+        let reference = Regex::new(&format!(
+            r##"(?m)^[ \t]*(?:#[ \t]*define[ \t]+{name}[ \t]+({literal})|(?:ENV|setx|setenv)[ \t]+{name}[ \t]+(?:({literal})|([^ \t\r\n\x0C"'`$<{{\[][^ \t\r\n\x0C"'`]*)[ \t]*\r?$))"##,
+        ))
+        .expect("reference regex");
+        let inputs = random_key_inputs(
+            0xd0c4_e4f1,
+            &[
+                &["", " ", "\t", "x", "\n"],
+                &[
+                    "#define", "# define", "ENV", "setx", "setenv", "env", "#undef", "ENVX",
+                ],
+                &[" ", "", "\t "],
+                &["", "DB_", "x", "é"],
+                &["PASSWORD", "apiKey", "TOKEN", "NAME"],
+                &[" ", "  ", "", "=", "\n"],
+                &[
+                    "hunter2",
+                    "\"hun ter2\"",
+                    "'a'",
+                    "\"\"",
+                    "$PW",
+                    "{x",
+                    "[redacted]:",
+                    "\"open",
+                    "a\"b",
+                    "é1",
+                    "two words",
+                    "'''t1\nt2'''",
+                    "",
+                ],
+                &["", " ", " // x", "\r"],
+                &["\n", "\n", "", " "],
+            ],
+            40_000,
+        );
+        assert_scanner_matches(
+            &reference,
+            &inputs,
+            |_, value, _| !value.starts_with(['"', '\'']) || between_quotes(value).len() >= 2,
+            |text, each| each_directive_secret(text, each),
+        );
+    }
+
+    #[test]
+    fn client_scanner_matches_reference_regex_on_random_inputs() {
+        let gap = r"(?:(?:[^\n;|&]|[\\`^]\r?\n)*?(?:[ \t]|[\\`^]\r?\n))??";
+        let end = r#"(?i-u:\.exe)?["']?[ \t]"#;
+        let value = r#"('[^'\n$<{][^'\n]*'|"[^"\n$<{][^"\n]*"|[^ \t\r\n\x0C"'`;|&)\\$<{][^ \t\r\n\x0C"'`;|&)\\]*)"#;
+        let reference = Regex::new(&format!(
+            r"(?:^|[^A-Za-z0-9_.-])(?:(?i-u:mysql(?:dump|admin)?|mariadb(?:-dump|-admin)?){end}{gap}-p{value}|(?i-u:redis-cli){end}{gap}-a[ \t]+{value}|(?i-u:mongo(?:sh|dump|restore)?|(?:docker|podman)(?:\.exe)? login){end}{gap}-p[ \t]+{value}|(?i-u:sqlcmd){end}{gap}-P[ \t]+{value}|(?i-u:sshpass){end}[ \t]*-p[ \t]*{value})",
+        ))
+        .expect("reference regex");
+        let inputs = random_key_inputs(
+            0xc11e_4775,
+            &[
+                &["", "/usr/bin/", "x", "my-", "(", "\n", "é", " "],
+                &[
+                    "mysql",
+                    "mysqldump",
+                    "mariadb-dump",
+                    "mariadb",
+                    "sshpass",
+                    "redis-cli",
+                    "mongosh",
+                    "mongo",
+                    "docker login",
+                    "sqlcmd",
+                    "psql",
+                    "MySQL",
+                    "docker.exe login",
+                ],
+                &["", "", ".exe", ".EXE\"", "'", ".ex"],
+                &[" ", " ", "\t", "", "x "],
+                &[
+                    "", "", "-u root ", "-h a\\\n", "x\\\r\n ", "x`\n ", "^\r\n", "a; ", "b | ",
+                    "-p ", "-a ", "x\n",
+                ],
+                &["-p", "-a", "-p ", "-a ", "--p", "-P", "-P "],
+                &[
+                    "hunter2",
+                    "'hun ter2'",
+                    "\"a\"",
+                    "\"\"",
+                    "$PW",
+                    "\"$PW\"",
+                    "<pw>",
+                    "3306:3306",
+                    "PASSWORD",
+                    "ab1${X}",
+                    "a1b2c3)",
+                    "'open",
+                    "é12345a",
+                ],
+                &["", " ", "\n", ";"],
+            ],
+            40_000,
+        );
+        assert_scanner_matches(
+            &reference,
+            &inputs,
+            |_, value, _| {
+                value.starts_with(['"', '\''])
+                    || (generated(value, 6) && !value.contains(['$', '<', '>', '{', '}', '(']))
+            },
+            |text, each| each_client_password(text, each),
+        );
     }
 
     #[test]
@@ -1274,6 +1847,271 @@ mod tests {
         }
     }
 
+    #[test]
+    fn powershell_secure_strings_are_replaced() {
+        assert_replaced(&[
+            (
+                "$password = ConvertTo-SecureString \"hunter2\" -AsPlainText -Force",
+                "$password = ConvertTo-SecureString [redacted] -AsPlainText -Force",
+            ),
+            (
+                "$s = ConvertTo-SecureString -String 'hunter2' -AsPlainText",
+                "$s = ConvertTo-SecureString -String [redacted] -AsPlainText",
+            ),
+            (
+                "ConvertTo-SecureString -AsPlainText -Force \"hunter2\"",
+                "ConvertTo-SecureString -AsPlainText -Force [redacted]",
+            ),
+        ]);
+        assert_readable(&[
+            "$password = ConvertTo-SecureString $env:DB_PW -AsPlainText -Force",
+            "$password = ConvertTo-SecureString \"$plain\" -AsPlainText -Force",
+            "$password = ConvertTo-SecureString -String \"\"",
+            "See ConvertTo-SecureString for \"details\"",
+        ]);
+    }
+
+    #[test]
+    fn ansible_and_make_settings_are_replaced() {
+        assert_replaced(&[
+            ("ansible_ssh_pass=hunter2", "ansible_ssh_pass=[redacted]"),
+            (
+                "ansible_become_pass: hunter2",
+                "ansible_become_pass: [redacted]",
+            ),
+            ("sudoPass: \"hunter2\"", "sudoPass: [redacted]"),
+            ("DB_PASSWORD ?= hunter2", "DB_PASSWORD ?= [redacted]"),
+            ("DB_PASSWORD?=hunter2", "DB_PASSWORD?=[redacted]"),
+            ("password ??= \"hunter2\";", "password ??= [redacted];"),
+        ]);
+        assert_readable(&[
+            "sshpass: command not found",
+            "DB_PASSWORD ?= $(shell pass show db)",
+            "this.token ??= readToken();",
+            "password ??= fallback;",
+            "let bypass = 1; compass: north",
+        ]);
+    }
+
+    #[test]
+    fn cdata_secrets_are_replaced_through_their_end() {
+        assert_replaced(&[
+            (
+                "<password><![CDATA[hun<ter2]]></password>",
+                "<password>[redacted]</password>",
+            ),
+            (
+                "<property name=\"password\"><![CDATA[hunter2x9]]></property>",
+                "<property name=\"password\">[redacted]</property>",
+            ),
+            ("<token><![CDATA[cut off", "<token>[redacted]"),
+        ]);
+        assert_readable(&[
+            "<password><![CDATA[]]></password>",
+            "<string name=\"password\"><![CDATA[Your password]]></string>",
+            "<name><![CDATA[hunter2x9]]></name>",
+        ]);
+    }
+
+    #[test]
+    fn oracle_passwords_in_double_quotes_are_replaced() {
+        assert_replaced(&[(
+            "ALTER USER bob IDENTIFIED BY \"hunter2\";",
+            "ALTER USER bob IDENTIFIED BY [redacted];",
+        )]);
+        assert_readable(&[
+            "sql = \"ALTER USER bob IDENTIFIED BY \" + quote(pw) + \";\"",
+            "sql = \"ALTER USER bob IDENTIFIED BY \"+pw+\";\"",
+            "IDENTIFIED BY \"$PW\"",
+            "echo PASSWORD \"hunter2\"",
+        ]);
+    }
+
+    #[test]
+    fn slack_configuration_tokens_and_signed_azure_urls_are_replaced() {
+        let signature = "abcDEF123%2Fxyz456abcDEF123xyz456abcDEF123xyz4%3D";
+        assert_eq!(
+            secrets(&format!(
+                "https://a.blob.core.windows.net/c?sv=2020&sig={signature}&se=1"
+            )),
+            "https://a.blob.core.windows.net/c?sv=2020&sig=[redacted]&se=1"
+        );
+        let url_safe = "0123456789abcdefghij-ABCDEFGHIJ_0123456789abcdefghij";
+        assert_eq!(
+            secrets(&format!("https://x.test/v?a=1&amp;sig={url_safe}&amp;b=2")),
+            "https://x.test/v?a=1&amp;sig=[redacted]&amp;b=2"
+        );
+        for token in [
+            concat!("xoxe-", "1-My0xLTEyMzQ1Njc4OTAtMTIzNDU2"),
+            concat!("xoxc-", "1234567890-abcdef"),
+            concat!("xoxd-", "abcdef0123%2Bxyz%3D"),
+        ] {
+            assert_eq!(secrets(&format!("a {token} b")), "a [redacted] b");
+        }
+        assert_readable(&[
+            "https://x.test/?sig=short&x=1",
+            "def verify(msg, sig=None, key=None): return check(msg, sig, key)",
+            "xoxe-short",
+        ]);
+    }
+
+    #[test]
+    fn a_directive_with_a_redacted_value_is_left_as_it_is() {
+        for text in ["ENV PASSWORD \"value\":", "ENV TOKEN r#\"a\"#b"] {
+            let once = secrets(text).into_owned();
+            assert_eq!(secrets(&once), once, "{text}");
+        }
+    }
+
+    #[test]
+    fn templates_that_hold_text_of_their_own_are_replaced_whole() {
+        assert_replaced(&[
+            ("password = `hunter2!${tenant}`;", "password = [redacted];"),
+            ("password = `${tenant}hunter2`;", "password = [redacted];"),
+            // An escaped `$` starts no expression, so all of it is text.
+            (r"apiKey = `hunter2!\${literal}`;", "apiKey = [redacted];"),
+            (r"apiKey = `hun\`ter2`;", "apiKey = [redacted];"),
+            (
+                "const password = `hunter2\nhunter3\n`;\nnext();",
+                "const password = [redacted];\nnext();",
+            ),
+            (
+                "password = `${a ? `x${b}` : { c: 1 }.c}hunter2`; ok",
+                "password = [redacted]; ok",
+            ),
+            (
+                "const password: string = `hunter2${x}`;",
+                "const password: string = [redacted];",
+            ),
+            ("{ password: `hunter2-${env}` }", "{ password: [redacted] }"),
+            // What an expression in a template assigns is looked at too.
+            (
+                "token = `${f({ password: \"hunter2\" })}`;",
+                "token = `${f({ password: [redacted] })}`;",
+            ),
+        ]);
+        assert_readable(&[
+            "const token = `${header}.${body}`;",
+            "const token = `${a ? `${b}` : c}`;",
+            "const token = `${prefix}-${id}`;",
+            "const token: string = `${readToken()}`;",
+            "const token = ``;",
+            "const label = `hunter2${x}`;",
+        ]);
+    }
+
+    /// Rust, PHP and shell strings go on over lines, and the one line that an outline shows of any
+    /// string, or a line cut at its length limit, holds no closing quote.
+    #[test]
+    fn literals_that_do_not_end_on_their_line_are_replaced() {
+        assert_replaced(&[
+            (
+                "const PASSWORD: &str = \"hunter2 a\nhunter3\";\nfn f() {}",
+                "const PASSWORD: &str = [redacted];\nfn f() {}",
+            ),
+            (
+                "const PASSWORD = 'hunter2 a\nhunter3';\nf('x');",
+                "const PASSWORD = [redacted];\nf('x');",
+            ),
+            ("API_KEY=\"hunter2 a b", "API_KEY=[redacted]"),
+            (
+                "API_KEY=\"!hunter2 a b\r\nx: 1",
+                "API_KEY=[redacted]\r\nx: 1",
+            ),
+            (
+                "let API_KEY: &str = \"hunter2 a",
+                "let API_KEY: &str = [redacted]",
+            ),
+            (
+                "let API_KEY: &str = r#\"hunter2 a",
+                "let API_KEY: &str = [redacted]",
+            ),
+            ("const password = `hunter2 a", "const password = [redacted]"),
+            (
+                "let password = String::from(\"hunter2 a",
+                "let password = String::from([redacted]",
+            ),
+            (
+                "const TOKEN: Option<&str> = Some(\"hunter2 a",
+                "const TOKEN: Option<&str> = Some([redacted]",
+            ),
+            (
+                "var apiKey string = `hunter2 a",
+                "var apiKey string = [redacted]",
+            ),
+            (
+                "password = `hunter2 a\r\nx: 1",
+                "password = [redacted]\r\nx: 1",
+            ),
+        ]);
+        assert_readable(&[
+            // These quotes close a string that began before the name.
+            "print(\"password: \" + name)\nprint(\"b\")",
+            "log('it is the token: ' + x);\nf('y');",
+            "echo \"password: \"$x\necho \"b\"",
+            "Use `token: ` in the header.\nMore prose.\nThen `other`.",
+            "say(\"token:\"); go();\nsay(\"b\");",
+            // Nothing follows the quote.
+            "password = \"\nx = 1",
+        ]);
+        // A quote that nothing closes takes its own line only.
+        let far = format!("password = \"hunter2 a\n{}\"", "x = 1\n".repeat(2_000));
+        assert!(secrets(&far).starts_with("password = [redacted]\nx = 1\n"));
+    }
+
+    #[test]
+    fn windows_command_names_are_recognized() {
+        assert_replaced(&[
+            (
+                "curl.exe -u bob:hunter2\r\n",
+                "curl.exe -u bob:[redacted]\r\n",
+            ),
+            (
+                "CURL.EXE --user bob:hunter2",
+                "CURL.EXE --user bob:[redacted]",
+            ),
+            (
+                "& \"C:\\Program Files\\curl.exe\" -u bob:hunter2",
+                "& \"C:\\Program Files\\curl.exe\" -u bob:[redacted]",
+            ),
+            ("mysql.exe -phunter2", "mysql.exe -p[redacted]"),
+            (
+                "MySQL.exe -u root -phunter2",
+                "MySQL.exe -u root -p[redacted]",
+            ),
+            (
+                "'C:\\bin\\mysqldump.exe' -phunter2",
+                "'C:\\bin\\mysqldump.exe' -p[redacted]",
+            ),
+            (
+                "\"/usr/bin/mysql\" -phunter2",
+                "\"/usr/bin/mysql\" -p[redacted]",
+            ),
+            ("SQLCMD.EXE -P hunter2", "SQLCMD.EXE -P [redacted]"),
+            (
+                "docker.exe login -u bob -p hunter2",
+                "docker.exe login -u bob -p [redacted]",
+            ),
+            // A line continues after a backtick in PowerShell and after `^` in a batch file.
+            (
+                "curl.exe `\r\n  -u bob:hunter2",
+                "curl.exe `\r\n  -u bob:[redacted]",
+            ),
+            (
+                "mysql.exe -u root ^\r\n  -phunter2",
+                "mysql.exe -u root ^\r\n  -p[redacted]",
+            ),
+        ]);
+        assert_readable(&[
+            "curl.example -u bob:hunter2",
+            "mysql.exec -phunter2",
+            "curl.exe -u $user:$password",
+            "libcurl.exe-notes -u a:b",
+            "docker.exe run -p 8080:80 login",
+            "mysql.exe -u root\r\nssh -phunter2",
+        ]);
+    }
+
     /// A hostile file is as large as a file that is read, 256 KiB, and repeats what makes a scanner
     /// look back or ahead. Linear scanners need milliseconds; one that is quadratic needs many
     /// seconds in a debug build.
@@ -1284,6 +2122,21 @@ mod tests {
             "\"\"\"token:\"\"\" ",
             "'''token='''\"\"\"token:\"\"\"",
             "token=`a ",
+            "token=`${",
+            "token=`${a}",
+            "token=`${`",
+            "token=`\\`",
+            "token=`${{}}` ",
+            "token: a=`${`}`",
+            "curl.exe `\n",
+            "token=\"a\\\"",
+            "token='a\n",
+            "a' token='b\n",
+            "` token=`a\n",
+            "token=\"a\ntoken='b\n",
+            "token: a=\"b",
+            "mysql.exe ^\n",
+            "\"mysql.exe\" -p ",
             "token=\"\\\"",
             "token='''' ",
             "token=r#\"a\" ",
@@ -1307,12 +2160,76 @@ mod tests {
             "authorization: ",
             "token=\"a\" + ",
             "token=\"a\"+\"b\" ",
+            "token: ",
+            "token: a=\"",
+            "token:a:a:a:a:a:a:a:a",
+            "token[",
+            "token[a]=\"b\"",
+            "token string=\"b\" ",
+            "token=='b1",
+            "ENV token a\n",
+            "ENV ",
+            "#define token \"a\"\n",
+            "mysql ",
+            "mysql -p ",
+            "mysql -pa1 ",
+            "mysql \\\n",
+            "sshpass -p ",
+            "redis-cli -a \"",
+            "\"token\" value=",
+            "a\",r#\"\n\"",
+            "token_2=/::",
+            "token:|",
+            "=,token",
+            "authorization=",
+            "authorization==",
+            "${token:-",
+            "${token:a",
+            "token||'b1",
+            "token ||\n",
+            "token or 'b1",
+            "token(\"",
+            "token{'a'",
+            "_token_",
+            "_-._",
+            "name: token\n",
+            "name: token value: a",
+            "name:token\nvalue:a #",
+            "\"name\":\"token\",\"value\":\"",
+            "<key>token</key><string>",
+            "<a name=\"token\">",
+            "PASSWORD '",
+            "identified by '",
+            "identified with a by ",
+            "password:\n",
+            "docker login ",
+            "mongo -p ",
+            "Private-Lines: 1\nAAAA\n",
+            "<token><![CDATA[",
+            "<a name=\"token\"><![CDATA[a]]>",
+            "ConvertTo-SecureString -a ",
+            "ConvertTo-SecureString \"\\\"",
+            "token?=(",
+            "token??=\"",
+            "identified by \"",
+            "?sig=a",
+            "1//0",
+            "ops_eyJ",
         ] {
-            let text = unit.repeat(262_144 / unit.len());
-            let started = std::time::Instant::now();
-            let _ = secrets(&text);
-            let elapsed = started.elapsed();
-            assert!(elapsed.as_secs() < 3, "{unit:?} took {elapsed:?}");
+            let scan = |size: usize| {
+                let mut text = unit.repeat(size / unit.len());
+                text.push('(');
+                let started = std::time::Instant::now();
+                let _ = secrets(&text);
+                started.elapsed()
+            };
+            let elapsed = scan(262_144);
+            // A slow or busy machine may need longer than that. Four times the text then takes a
+            // linear scanner about 4 times as long, and a quadratic one 16 times.
+            assert!(
+                elapsed.as_secs() < 3 || elapsed < scan(65_536) * 8,
+                "{unit:?} took {elapsed:?}"
+            );
         }
     }
 
@@ -1437,5 +2354,572 @@ mod tests {
         ] {
             assert_eq!(secrets(text), text, "{text}");
         }
+    }
+
+    #[test]
+    fn a_secret_given_to_a_declared_name_is_replaced_and_its_type_kept() {
+        for (text, expected) in [
+            // Rust, TypeScript, Kotlin, Swift and Python put the type after the name.
+            (
+                "const API_KEY: &str = \"hunter2\";",
+                "const API_KEY: &str = [redacted];",
+            ),
+            (
+                "static DB_PASSWORD: &'static str = \"hunter2\";",
+                "static DB_PASSWORD: &'static str = [redacted];",
+            ),
+            (
+                "private readonly apiKey: string = 'hunter2';",
+                "private readonly apiKey: string = [redacted];",
+            ),
+            (
+                "const token: string | undefined = \"hunter2\";",
+                "const token: string | undefined = [redacted];",
+            ),
+            (
+                "val dbPassword: String = \"hunter2\"",
+                "val dbPassword: String = [redacted]",
+            ),
+            (
+                "var authToken: String? = \"hunter2\"",
+                "var authToken: String? = [redacted]",
+            ),
+            ("api_key: str = 'hunter2'", "api_key: str = [redacted]"),
+            (
+                "password: Optional[str] = \"hunter2\"",
+                "password: Optional[str] = [redacted]",
+            ),
+            (
+                "def connect(password: str = \"hunter2\", port: int = 1):",
+                "def connect(password: str = [redacted], port: int = 1):",
+            ),
+            (
+                "const secret: []const u8 = \"hunter2\";",
+                "const secret: []const u8 = [redacted];",
+            ),
+            (
+                "CONF_TOKEN: Final = \"hunter2\"",
+                "CONF_TOKEN: Final = [redacted]",
+            ),
+            // Go puts it after the name without a colon, and C has the size there.
+            (
+                "var dbPassword string = \"hunter2\"",
+                "var dbPassword string = [redacted]",
+            ),
+            (
+                "static char password[] = \"hunter2\";",
+                "static char password[] = [redacted];",
+            ),
+            (
+                "char db_password[MAX_LEN] = \"hun\" + \"ter2\";",
+                "char db_password[MAX_LEN] = [redacted];",
+            ),
+            // A hash entry and a comparison, when the value looks generated.
+            ("password => \"hunter2-raw-1\"", "password => [redacted]"),
+            (
+                "if token == \"hunter2-raw-1\" {",
+                "if token == [redacted] {",
+            ),
+            (
+                "if (apiKey !== 'hunter2-raw-1') {",
+                "if (apiKey !== [redacted]) {",
+            ),
+        ] {
+            assert_eq!(secrets(text), expected, "{text}");
+            assert_eq!(secrets(expected), expected, "not stable: {expected}");
+            assert_eq!(crate::Config::default().redact(text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_declaration_that_holds_no_secret_stays_readable() {
+        for text in [
+            "def login(password: str, kind: str = \"basic\"):",
+            "interface A { password: string; kind: \"basic\" }",
+            "function f(token: string, kind = \"basic\") {}",
+            "token: Optional[str] = None",
+            "token: str = \"\"",
+            "let token: &str = &header[7..];",
+            "const token: string = await read(\"path\");",
+            "token ::= \"a\" | \"b\"",
+            "Kind::Token => \"token\",",
+            "Self::Password => \"password\",",
+            "if token == \"bearer\" {",
+            "if grant_type == \"password\" {",
+            "token[0] = '-';",
+            "tokens[1] = \"hunter2\"",
+            "var tokenizer string = \"hunter2\"",
+            "max_tokens: int = \"4096\"",
+        ] {
+            assert_eq!(secrets(text), text, "{text}");
+            assert_eq!(crate::Config::default().redact(text), text, "{text}");
+        }
+    }
+
+    #[test]
+    fn secrets_in_directives_and_settings_files_are_replaced() {
+        for (text, expected) in [
+            (
+                "#define DB_PASSWORD \"hunter2\"\n",
+                "#define DB_PASSWORD [redacted]\n",
+            ),
+            (
+                "  # define API_KEY \"hunter2\" // note",
+                "  # define API_KEY [redacted] // note",
+            ),
+            (
+                "FROM x\nENV DB_PASSWORD hunter2\nRUN y",
+                "FROM x\nENV DB_PASSWORD [redacted]\nRUN y",
+            ),
+            ("ENV API_KEY \"hun ter2\"\r\n", "ENV API_KEY [redacted]\r\n"),
+            (
+                "<add key=\"ApiKey\" value=\"hunter2\" />",
+                "<add key=\"ApiKey\" value=[redacted] />",
+            ),
+            (
+                "<property name=\"db.password\"\n  value='hunter2'/>",
+                "<property name=\"db.password\"\n  value=[redacted]/>",
+            ),
+        ] {
+            assert_eq!(secrets(text), expected, "{text}");
+            assert_eq!(secrets(expected), expected, "not stable: {expected}");
+            assert_eq!(crate::Config::default().redact(text), expected, "{text}");
+        }
+        for text in [
+            "#define SECRET_KEY OTHER_KEY",
+            "#define MAX_TOKENS \"12\"",
+            "ENV DB_PASSWORD $PASSWORD",
+            "ENV PASSWORD must be set before the build",
+            "ENVIRONMENT PASSWORD hunter2",
+            "ENV APP_NAME hunter2",
+            "<input name=\"password\" values=\"a\" />",
+            "<add key=\"Theme\" value=\"dark\" />",
+        ] {
+            assert_eq!(secrets(text), text, "{text}");
+        }
+    }
+
+    #[test]
+    fn passwords_given_to_a_client_with_a_short_flag_are_replaced() {
+        for (text, expected) in [
+            (
+                "mysql -u root -phunter2 shop",
+                "mysql -u root -p[redacted] shop",
+            ),
+            (
+                "/usr/bin/mysqldump -uroot \\\n  -p'hun ter2' shop",
+                "/usr/bin/mysqldump -uroot \\\n  -p[redacted] shop",
+            ),
+            (
+                "run(\"mariadb -phunter2\")",
+                "run(\"mariadb -p[redacted]\")",
+            ),
+            (
+                "sshpass -p hunter2 ssh host",
+                "sshpass -p [redacted] ssh host",
+            ),
+            (
+                "redis-cli -h cache -a hunter2 ping",
+                "redis-cli -h cache -a [redacted] ping",
+            ),
+        ] {
+            assert_eq!(secrets(text), expected, "{text}");
+            assert_eq!(secrets(expected), expected, "not stable: {expected}");
+            assert_eq!(crate::Config::default().redact(text), expected, "{text}");
+        }
+        for text in [
+            "mysql -u root -p shop",
+            "mysql -p$PASSWORD shop",
+            "mysql -p\"$PASSWORD\" shop",
+            "mysql -p<password>",
+            "mysql -pPASSWORD",
+            "docker run --name mysql -p3306:3306 mysql:8",
+            "sshpass -p \"$PASSWORD\" ssh host",
+            "sshpass -e ssh host",
+            "redis-cli -a $AUTH ping",
+            "mysqlx -phunter2",
+            "mysql\nmkdir -parents1",
+        ] {
+            assert_eq!(secrets(text), text, "{text}");
+        }
+    }
+
+    fn assert_replaced(cases: &[(&str, &str)]) {
+        for &(text, expected) in cases {
+            assert_eq!(secrets(text), expected, "{text}");
+            assert_eq!(secrets(expected), expected, "not stable: {expected}");
+            assert_eq!(crate::Config::default().redact(text), expected, "{text}");
+        }
+    }
+
+    fn assert_readable(texts: &[&str]) {
+        for &text in texts {
+            assert_eq!(secrets(text), text, "{text}");
+            assert_eq!(crate::Config::default().redact(text), text, "{text}");
+        }
+    }
+
+    #[test]
+    fn private_nested_numbered_and_environment_names_are_sensitive() {
+        assert_replaced(&[
+            // A leading underscore marks a private field in Python, C#, Dart and TypeScript.
+            (
+                "self._password = \"hunter2\"",
+                "self._password = [redacted]",
+            ),
+            (
+                "private string _apiKey = \"hunter2\";",
+                "private string _apiKey = [redacted];",
+            ),
+            ("__token = 'hunter2'", "__token = [redacted]"),
+            // `__` separates the levels of nested settings in .NET, Django and pydantic.
+            ("SMTP__PASSWORD=hunter2", "SMTP__PASSWORD=[redacted]"),
+            ("Smtp__Password: hunter2", "Smtp__Password: [redacted]"),
+            ("DB_PASSWORD_PROD=hunter2", "DB_PASSWORD_PROD=[redacted]"),
+            (
+                "api-key-staging: \"hunter2\"",
+                "api-key-staging: [redacted]",
+            ),
+            ("API_KEY_2=hunter2", "API_KEY_2=[redacted]"),
+            ("password1 = 'hunter2'", "password1 = [redacted]"),
+        ]);
+        assert_readable(&[
+            "TOKEN_LIMIT_PROD=hunter2",
+            "password_product = \"hunter2\"",
+            "token_123 = \"hunter2\"",
+            "PASSWORD_MIN_LENGTH=12",
+            "_tokenizer = \"hunter2\"",
+        ]);
+    }
+
+    #[test]
+    fn a_name_without_a_value_does_not_take_the_next_line() {
+        assert_readable(&[
+            "DB_PASSWORD=\nDB_HOST=localhost\n",
+            "API_TOKEN=\r\nLOG_LEVEL=debug\r\n",
+            "if not token:\n    return {\"base\": \"invalid\"}\n",
+            "if not self.token:\n    return\n",
+            "if password:\n    raise\n",
+            "while token:\n    advance()\n    continue\n",
+            "password:\n  description: shown once\n",
+            "password:\n  required:\n",
+        ]);
+        assert_replaced(&[
+            ("password:\n  hunter2\n", "password:\n  [redacted]\n"),
+            (
+                "password:\n  \"hunter2\"\nuser: me",
+                "password:\n  [redacted]\nuser: me",
+            ),
+            (
+                "const apiToken =\n  \"hunter2\";",
+                "const apiToken =\n  [redacted];",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn a_reference_to_another_sensitive_name_stays_readable() {
+        assert_readable(&[
+            "token = self.token",
+            "self.token = self._session.access_token",
+            "self._password = password",
+            "self._api_key = given",
+            "login(password=self._password, user=user)",
+            "Client(token=token, timeout=3)",
+            "Client(host, token=token)",
+            "{CONF_PASSWORD: TEST_PASSWORD, CONF_HOST: \"a\"}",
+            "password = user_input.password",
+            "password = var.db_password",
+            "client = Client(secret: this.secret)",
+        ]);
+        assert_replaced(&[
+            // Without a sign that it is code, it may be a weak password.
+            ("password: my_password", "password: [redacted]"),
+            ("DB_PASSWORD=password", "DB_PASSWORD=[redacted]"),
+            ("PASSWORD=hunter.two", "PASSWORD=[redacted]"),
+            (
+                "{password: hunter2, user: me}",
+                "{password: [redacted] user: me}",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn an_empty_value_is_no_secret() {
+        assert_readable(&[
+            "password = \"\"",
+            "let token = '';",
+            "{\"password\": \"\", \"user\": \"me\"}",
+            "\"{\\\"password\\\":\\\"\\\"}\"",
+            "const token = ``;",
+            "data.get(\"token\", \"\")",
+            "<add key=\"ApiKey\" value=\"\" />",
+        ]);
+        assert_replaced(&[
+            ("password = \"\" + \"hunter2\"", "password = [redacted]"),
+            ("password = \" \"", "password = [redacted]"),
+        ]);
+    }
+
+    #[test]
+    fn the_default_of_a_sensitive_setting_is_replaced() {
+        assert_replaced(&[
+            // Shell, Docker Compose and Spring.
+            (
+                "password: ${DB_PASSWORD:-hunter2}",
+                "password: ${DB_PASSWORD:-[redacted]}",
+            ),
+            (
+                "echo \"${API_TOKEN:=hunter2}\"",
+                "echo \"${API_TOKEN:=[redacted]}\"",
+            ),
+            (
+                "password=${db.password:hunter2}",
+                "password=${db.password:[redacted]}",
+            ),
+            // JavaScript, PHP and Python.
+            (
+                "const password = process.env.DB_PASSWORD || \"hunter2-raw\";",
+                "const password = process.env.DB_PASSWORD || [redacted];",
+            ),
+            (
+                "key: process.env[\"API_KEY\"] ??\n  'hunter2-raw',",
+                "key: process.env[\"API_KEY\"] ??\n  [redacted],",
+            ),
+            (
+                "$pw = getenv('DB_PASSWORD') ?: 'hunter2-raw';",
+                "$pw = getenv('DB_PASSWORD') ?: [redacted];",
+            ),
+            (
+                "pw = os.environ.get(\"DB_PASSWORD\") or \"hunter2-raw\"",
+                "pw = os.environ.get(\"DB_PASSWORD\") or [redacted]",
+            ),
+        ]);
+        assert_readable(&[
+            "echo ${TOKEN:0:8} ${TOKEN: -4} ${TOKEN:4}",
+            "${TOKEN:?set TOKEN first} ${TOKEN:+set}",
+            "password: ${DB_PASSWORD:-$OTHER}",
+            "password: ${DB_PASSWORD:-}",
+            "format!(\"${token:>8} ${token:.2}\")",
+            "${MAX_TOKENS:-hunter2}",
+            "const token = given() || \"\";",
+            "if (!token || kind === \"hunter2-raw\") {}",
+            "const mode = token ?? \"none\";",
+            "ask for a password or \"passkey\"",
+        ]);
+    }
+
+    #[test]
+    fn a_generated_value_given_to_a_sensitive_call_or_constructor_is_replaced() {
+        assert_replaced(&[
+            (
+                "builder.setPassword(\"hunter2-raw\")",
+                "builder.setPassword([redacted])",
+            ),
+            (
+                ".password(\"hunter2-raw\").build()",
+                ".password([redacted]).build()",
+            ),
+            (
+                "std::string password{\"hunter2-raw\"};",
+                "std::string password{[redacted]};",
+            ),
+            (
+                "SET PASSWORD FOR 'bob' = PASSWORD('hunter2-raw');",
+                "SET PASSWORD FOR 'bob' = PASSWORD([redacted]);",
+            ),
+            (
+                "static TOKEN: Option<&str> = Some(\"hunter2\");",
+                "static TOKEN: Option<&str> = Some([redacted]);",
+            ),
+            (
+                "let secret: SecretString = SecretString::new(\"hunter2\");",
+                "let secret: SecretString = SecretString::new([redacted]);",
+            ),
+        ]);
+        assert_readable(&[
+            "input_password(\"Enter your password\")",
+            "get_token(\"session\")",
+            "reset_password(user, \"hunter2-raw\")",
+            "tokens(\"hunter2-raw\")",
+            "let token: Token = Token::parse(\"hunter2\");",
+            "let token: Option<&str> = Some(\"\");",
+        ]);
+    }
+
+    #[test]
+    fn a_value_next_to_the_name_it_belongs_to_is_replaced() {
+        assert_replaced(&[
+            // Kubernetes and Docker Compose, then an ECS task definition.
+            (
+                "- name: DB_PASSWORD\n  value: hunter2\n- name: A",
+                "- name: DB_PASSWORD\n  value: [redacted]\n- name: A",
+            ),
+            (
+                "- name: DB_PASSWORD\r\n  value: hun ter2 # note\r\n",
+                "- name: DB_PASSWORD\r\n  value: [redacted] # note\r\n",
+            ),
+            (
+                "- name: \"API_KEY\"\n  value: \"hunter2\"",
+                "- name: \"API_KEY\"\n  value: [redacted]",
+            ),
+            (
+                "{\"name\": \"DB_PASSWORD\", \"value\": \"hunter2\"}",
+                "{\"name\": \"DB_PASSWORD\", \"value\": [redacted]}",
+            ),
+            (
+                "[{\"Key\":\"ApiKey\",\n\"Value\":\"hunter2\"}]",
+                "[{\"Key\":\"ApiKey\",\n\"Value\":[redacted]}]",
+            ),
+            // An element that names the setting in an attribute, and a property list.
+            (
+                "<property name=\"password\">hunter2-raw</property>",
+                "<property name=\"password\">[redacted]</property>",
+            ),
+            (
+                "<key>ApiKey</key>\n\t<string>hunter2-raw</string>",
+                "<key>ApiKey</key>\n\t<string>[redacted]</string>",
+            ),
+        ]);
+        assert_readable(&[
+            "- name: DB_PASSWORD\n  valueFrom:\n    secretKeyRef:\n      name: db\n",
+            "- name: DB_PASSWORD\n  value: $(OTHER)\n",
+            "- name: DB_PASSWORD\n  value: {{ .Values.password }}\n",
+            "- name: DB_HOST\n  value: hunter2\n",
+            "- name: DB_PASSWORD\n- name: B\n  value: hunter2\n",
+            "{\"name\": \"password\", \"value\": \"\"}",
+            "{\"name\": \"password\", \"value\": null}",
+            "<string name=\"error_password\">The password needs 8 letters</string>",
+            "<string name=\"password\">Password</string>",
+            "<key>Theme</key>\n<string>hunter2-raw</string>",
+        ]);
+    }
+
+    #[test]
+    fn passwords_in_sql_statements_are_replaced() {
+        assert_replaced(&[
+            (
+                "CREATE USER 'bob'@'%' IDENTIFIED BY 'hunter2';",
+                "CREATE USER 'bob'@'%' IDENTIFIED BY [redacted];",
+            ),
+            (
+                "alter user bob identified with mysql_native_password by 'hun''ter2';",
+                "alter user bob identified with mysql_native_password by [redacted];",
+            ),
+            (
+                "CREATE USER bob IDENTIFIED WITH 'caching_sha2_password' BY 'hunter2';",
+                "CREATE USER bob IDENTIFIED WITH 'caching_sha2_password' BY [redacted];",
+            ),
+            (
+                "CREATE ROLE bob LOGIN PASSWORD 'hunter2' SUPERUSER;",
+                "CREATE ROLE bob LOGIN PASSWORD [redacted] SUPERUSER;",
+            ),
+            (
+                "alter role bob with encrypted password 'hunter2';",
+                "alter role bob with encrypted password [redacted];",
+            ),
+        ]);
+        assert_readable(&[
+            "the password 'abc' is too short",
+            "grouped by 'name'",
+            "identified by its 'name'",
+            "f\"ALTER ROLE bob PASSWORD '{password}'\"",
+            "ALTER ROLE bob PASSWORD '%s'",
+            "ALTER ROLE bob PASSWORD ''",
+            "'WITH PASSWORD ' + quote(password) + ' x'",
+        ]);
+    }
+
+    #[test]
+    fn more_clients_shell_settings_and_glued_flags_are_covered() {
+        assert_replaced(&[
+            (
+                "docker login -u bob -p hunter2 ghcr.io",
+                "docker login -u bob -p [redacted] ghcr.io",
+            ),
+            (
+                "mongosh -u bob -p hunter2 shop",
+                "mongosh -u bob -p [redacted] shop",
+            ),
+            (
+                "mongodump -u bob -p 'hun ter2'",
+                "mongodump -u bob -p [redacted]",
+            ),
+            (
+                "sqlcmd -S db -U sa -P hunter2",
+                "sqlcmd -S db -U sa -P [redacted]",
+            ),
+            (
+                "redis-cli --pass hunter2 ping",
+                "redis-cli --pass [redacted] ping",
+            ),
+            (
+                "curl -sS -ubob:hunter2 https://x.test",
+                "curl -sS -ubob:[redacted] https://x.test",
+            ),
+            (
+                "setx DB_PASSWORD hunter2\r\n",
+                "setx DB_PASSWORD [redacted]\r\n",
+            ),
+            (
+                "  setenv API_TOKEN 'hun ter2'",
+                "  setenv API_TOKEN [redacted]",
+            ),
+        ]);
+        assert_readable(&[
+            "docker run -p 8080:80 app",
+            "docker login -u bob --password-stdin",
+            "docker login -u bob -p $TOKEN",
+            "mongosh -u bob -p",
+            "mongo --port 27017 -p",
+            "sqlcmd -S db -p hunter2",
+            "app --pass one --bypass hunter2",
+            "curl -url https://x.test:8080",
+            "setx PATH hunter2",
+            "setenv PASSWORD to the value you were given",
+        ]);
+    }
+
+    #[test]
+    fn more_provider_tokens_are_replaced_and_their_prefixes_alone_are_not() {
+        let digits = "0123456789abcdefghijABCDEFGHIJ".repeat(9);
+        let upper = digits.to_uppercase();
+        let hex = "0123456789abcdef".repeat(4);
+        for token in [
+            format!("NRAK-{}", &upper[..27]),
+            format!("pscale_tkn_{}", &digits[..43]),
+            format!("pscale_pw_{}", &digits[..43]),
+            format!("EZAK{}", &digits[..54]),
+            format!("sq0csp-{}", &digits[..43]),
+            format!("sq0atp-{}", &digits[..22]),
+            format!(
+                "pat-na1-{}-{}-{}-{}-{}",
+                &hex[..8],
+                &hex[..4],
+                &hex[..4],
+                &hex[..4],
+                &hex[..12]
+            ),
+            format!("fm2_{}", &digits[..150]),
+            format!("ops_eyJ{}", &digits[..260]),
+            format!("ABSK{}=", &digits[..131]),
+            format!("tfp_{}", &digits[..59]),
+            format!("1//0{}", &digits[..90]),
+        ] {
+            assert_eq!(
+                secrets(&format!("a {token} b")),
+                "a [redacted] b",
+                "{token}"
+            );
+        }
+        assert_replaced(&[(
+            "Public-Lines: 1\nAAAA\nPrivate-Lines: 2\nAAAAhunter\nBBBBtwo=\nPrivate-MAC: 00ff\n",
+            "Public-Lines: 1\nAAAA\nPrivate-Lines: 2\n[redacted]\nPrivate-MAC: 00ff\n",
+        )]);
+        assert_readable(&[
+            "NRAK-short pscale_tkn_ EZAKI sq0csp- pat-na1-region fm2_radio",
+            "ops_eyJ ABSKIP tfp_probability 1//0 http://a.test/1//0/b",
+            "Private-Lines: how many lines follow",
+        ]);
     }
 }

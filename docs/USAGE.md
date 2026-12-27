@@ -199,7 +199,7 @@ Set `WHEREIN_TRACE=1` to include a `"trace"` diagnostic line (cache hit/miss, wa
 
 ### Configuration file (`--config`)
 
-By default, `wherein` uses zero config files and runs with its built-in filters and 54 redaction rules. All published performance numbers are measured under this default configuration.
+By default, `wherein` uses zero config files and runs with its built-in filters and 76 redaction rules. All published performance numbers are measured under this default configuration.
 
 When you want custom path exclusions or org-specific redaction rules, pass an explicit config file with `--config <file>`:
 
@@ -435,6 +435,8 @@ let large_context = Budget {
     attached: 5,
 };
 ```
+
+`files` and `per_file` are upper limits, not targets. The best match may use all of `per_file`. A file with a lower score gets less, down to 1 KiB at half the best score or below, and what it gives up is left unused rather than passed to a weaker match. A question with one clear answer therefore sends much less than `files`. To send more of the weaker matches, raise `per_file`; to be sure of one file's place, name it in the question or in `focus`.
 
 Note: When `attached == 0`, `gather` switches to agent layout (relevance-ordered map, file outlines, and `seeds`). When `attached > 0`, `gather` uses ask layout (alphabetical map and path-ordered attached files for prompt-prefix cache stability).
 
